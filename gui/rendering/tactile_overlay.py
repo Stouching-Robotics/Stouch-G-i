@@ -11,14 +11,16 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from gui.rendering.tactile import HAND_REGIONS_LEFT, HAND_REGIONS_RIGHT
+from gui.rendering.tactile import (
+    HAND_REGIONS_LEFT, HAND_REGIONS_RIGHT, palm_out_column,
+)
 
 
 _SIDES = ("left", "right")
 _FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
 _FINGER_ORDER = {
-    "left": ("pinky", "ring", "middle", "index", "thumb"),
-    "right": _FINGER_NAMES,
+    "left": _FINGER_NAMES,
+    "right": _FINGER_NAMES[::-1],
 }
 _GRID_COLS = 15
 _GRID_ROWS = 13
@@ -360,15 +362,18 @@ def _draw_resize_grip(img: np.ndarray, side: str, card_rect) -> None:
 
 
 def _display_matrix(values: np.ndarray, side: str) -> np.ndarray:
-    """Place every active region using render_hand's established orientation."""
+    """Project each active region into the palm-out card grid."""
 
     regions = HAND_REGIONS_LEFT if side == "left" else HAND_REGIONS_RIGHT
     _, bounds = _REGION_LAYOUT[side]
     displayed = np.zeros((_GRID_ROWS, _GRID_COLS), np.float32)
     for name, config in regions.items():
         block = values[np.ix_(config["rows"], config["cols"])]
-        # Exact cell order used by render_hand(..., mirror=side == "left").
+        # The left fingers already run in V1.7 canonical X order within
+        # each triplet. The whole-card flip moves those groups intact.
         oriented = block[::-1, ::-1] if side == "left" else block.T
+        if side != "left" or name == "palm":
+            oriented = oriented[:, ::-1]
         col0, row0, col1, row1 = bounds[name]
         displayed[row0:row1, col0:col1] = oriented
     return np.ascontiguousarray(displayed)
@@ -655,7 +660,8 @@ def _render_card_template(side: str, cell: int) -> tuple:
     tick_baseline = grid_y - int(round(5 * ui))
     for col in range(_GRID_COLS):
         _centered_text(
-            card, str(col + 1), grid_x + col * cell + cell // 2,
+            card, str(palm_out_column(col, _GRID_COLS) + 1),
+            grid_x + col * cell + cell // 2,
             tick_baseline, small, (180, 166, 151))
 
     # Draw only the 195 mapped cells; inactive raw-matrix rows/columns are not

@@ -111,7 +111,7 @@ def show_pose(args: argparse.Namespace) -> None:
         print("No pose passed the warmup checks in this run.")
     else:
         print(f"side={latest.side} sequence={latest.sequence} "
-              f"joint_xyzw={latest.joint_xyzw.shape} keypoints_m={latest.joints_m.shape}")
+              f"keypoints_m={latest.joints_m.shape}")
 
 
 def show_demo(args: argparse.Namespace) -> None:

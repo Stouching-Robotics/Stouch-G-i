@@ -66,7 +66,7 @@ _TACTILE_COLUMNS = {
     "right": "observation.tactile.right_glove",
 }
 
-# Recorded 21-keypoint bone connections + groups: 0 thumb 1 index 2 middle 3 ring 4 pinky 5 metacarpal
+# MANO 21-keypoint bone connections + groups: 0 thumb 1 index 2 middle 3 ring 4 pinky 5 metacarpal
 BONES = [
     (0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0),                # thumb
     (0, 5, 1), (5, 6, 1), (6, 7, 1), (7, 8, 1),                # index

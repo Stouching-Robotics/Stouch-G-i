@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
-"""USB capture backend shared by the Friston calibration GUI and scripted SDK."""
+"""imu_calibrate_cli.py — STM32 16-IMU 手套标定后端（无交互向导）
+
+提供 ``ImuCalibrationCLI`` 后端，供 GUI 与 SDK 复用：连接 STM32 手套、驱动
+``HandStateMachine`` 状态机、采集 16-IMU 标定位姿，并经 ``build_payload()``
+输出独立 JSON 标定文件（**不修改 config.json**、默认不覆盖已有文件）。
+
+求解完全复用 ``algorithm/hand/hand.py::HandStateMachine`` 的 update_*_calibrator：
+采集（get_averaged_hand_pose_input / get_seq_hand_pose_input）内置静止度检查
+（RMS≤3°、峰值≤8°），CALC 内置质量门（根残差≤15°、接触间隙≤2mm）。
+
+原交互式终端向导（run_all / run_step / --check-stream 等）已移除；标定流程
+改由 ``gui/imu_calibration_gui.py`` 与 ``algorithm/calibration_session.py`` 驱动。
+"""
 
 from __future__ import annotations
 
 import sys
+import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from common.paths import SDK_ROOT
@@ -25,6 +38,11 @@ from glove_io.device_registry import (
 )
 from algorithm.utils import get_average_rotation
 import common.usb_cdc as usb_cdc_mod
+
+# torch, HandStateMachine, ManoState and MoCapConfig are imported inside
+# boot() instead of here.  Together they pull in torch, the hand model and the
+# pydantic datamodels (~2 s of imports) and are only needed once a glove is
+# actually connected, so the GUI can show its window before paying for them.
 
 # 接收线程断连/重连时刷 INFO，标定后端只需要告警级
 logger.remove()
@@ -68,7 +86,7 @@ def default_out_path(side: str = "right") -> Path:
     同秒重复运行时自动加 -1/-2… 后缀，绝不覆盖旧文件。"""
     base = _PROJECT_ROOT / "calibration"
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    prefix = "imu_calibration_left" if side == "left" else "imu_calibration_right"
+    prefix = "imu_calibration_left" if side == "left" else "imu_calibration"
     candidate = base / f"{prefix}_{ts}.json"
     if not candidate.exists():
         return candidate
@@ -87,6 +105,8 @@ class ImuCalibrationCLI:
         self.hand_config = None
         self.config = None
         self.bound_serial = ""
+        self._loop_stop = threading.Event()
+        self._loop_thread = None
 
     @staticmethod
     def _serial_for_port(serial_port: str | None) -> str:
@@ -101,8 +121,15 @@ class ImuCalibrationCLI:
 
     # ---------------------------------------------------------------- boot
     def boot(self) -> None:
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            raise StreamError("The previous calibration session is still running")
+        self._loop_stop.clear()
+        # Heavy imports deferred here (see module doc note): they are only
+        # needed when a glove is actually connected, not to show the GUI.
+        import torch
         from common.datamodels import MoCapConfig
-        from algorithm.friston_calibration import FristonCalibrationHand
+        from algorithm.hand import HandStateMachine
+        from algorithm.hand_model import ManoState
 
         config, err = MoCapConfig.read_from_disk(str(self.args.config))
         if err is not None:
@@ -127,11 +154,53 @@ class ImuCalibrationCLI:
         self.hand_config = hc
         self.config = config
 
-        self.hand = FristonCalibrationHand(hc, hand_side.value)
+        # 显式 ManoState（LEFT/RIGHT / CPU）。
+        mano_state = ManoState(
+            identifier=hand_side.value,
+            hand_id=hand_side,
+            device=torch.device("cpu"),
+        )
+        self.hand = HandStateMachine(
+            hc, mano_state=mano_state)
         self.hand.set_calibration_workflow(
             getattr(self.args, "calibration_workflow", "simplified"),
             include_return_open=getattr(self.args, "include_return_open", False))
-        self.hand.start()
+
+        def _drive():
+            # 无 GUI 时驱动状态机 unconnected→connected→spin，
+            # 与 pc/main_gui_v2.py background_loop 的 m.loop()+sleep 同模式。
+            while not self._loop_stop.is_set():
+                try:
+                    self.hand.loop()
+                except Exception as exc:
+                    logger.warning(f"state loop: {exc}")
+                # wait() returns immediately once shutdown() sets _loop_stop,
+                # so closing the calibration window no longer waits out the
+                # full 0.5 s inter-loop sleep.
+                self._loop_stop.wait(0.5)
+
+        self._loop_thread = threading.Thread(target=_drive, name="hand-loop", daemon=True)
+        self._loop_thread.start()
+
+        # 阶段1：接收线程已启动（on_enter_connected 创建 hand._thread）
+        deadline = time.monotonic() + self.args.startup_timeout
+        while time.monotonic() < deadline:
+            thread = getattr(self.hand, "_thread", None)
+            if thread is not None and thread.is_alive():
+                break
+            time.sleep(0.2)
+        else:
+            raise StreamError(self._port_help_text())
+
+        # 阶段2：缓冲区内出现新帧
+        baseline = self.hand.buffer.get_counter()
+        deadline = time.monotonic() + self.args.startup_timeout
+        while time.monotonic() < deadline:
+            if self.hand.buffer.get_counter() > baseline:
+                break
+            time.sleep(0.2)
+        else:
+            raise StreamError(self._port_help_text())
 
         # 阶段3：16 路全部在线
         if not self.wait_stream_healthy(self.args.startup_timeout):
@@ -190,9 +259,76 @@ class ImuCalibrationCLI:
 
     # --------------------------------------------------------------- output
     def build_payload(self) -> dict:
-        serial = self.bound_serial or load_device_registry(self.args.registry)[self.args.side]["usb_serial"]
-        return self.hand.build_payload(serial)
+        hc = self.hand_config
+        shape_payload = hc.param_shape_calib
+        profile = (shape_payload.get("sensor_motion_refit")
+                   if isinstance(shape_payload, dict) else None)
+        if (isinstance(profile, dict)
+                and profile.get("calibration_policy") == "installation-neutral-verified-v1"):
+            from common.calibration_validation import is_return_open_skipped
+            quality = profile.get("quality")
+            validation = quality.get("return_open_validation") if isinstance(quality, dict) else None
+            passed = isinstance(validation, dict) and validation.get("passed") is True
+            skipped = is_return_open_skipped(validation)
+            samples = shape_payload.get("motion_refit_samples")
+            if skipped and isinstance(samples, dict) and "return_open_xyzw" in samples:
+                raise ValueError("Skipped return-open validation must not contain verification captures")
+            if not passed and not skipped:
+                raise ValueError(
+                    "Return-open validation is required before saving this calibration; "
+                    "complete the return-open verification step or explicitly skip it")
+        cal = self.hand.mano_state.raw2mano_calibrator
+        cc = self.hand.mano_state.contact_calibrator
+        qr_shape = cc.quality_report if cc is not None else {}
+        root_q = cal.quality_report.get("root", {}) if cal is not None else {}
+        return {
+            "schema_version": 1,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "tool": "imu_calibrate_cli",
+            "side": self.args.side,
+            "hardware_id": hc.hardware_id,
+            "calibration_hardware_id": hc.calibration_hardware_id,
+            "channel_to_hand": list(hc.channel_to_hand),
+            "usb_vid": hc.usb_vid,
+            "usb_pid": hc.usb_pid,
+            "usb_serial": self.bound_serial
+            or load_device_registry(self.args.registry)[self.args.side]["usb_serial"],
+            "fps": hc.fps,
+            # param_inst_calib / param_shape_calib 与 config.json 的 schema 完全一致，
+            # 可直接回灌 MoCapHandConfig 重建（见验证步骤 4）。
+            "param_inst_calib": hc.param_inst_calib,
+            "param_shape_calib": hc.param_shape_calib,
+            "quality": {
+                "root": {
+                    "max_residual_deg": root_q.get("max_residual_deg"),
+                    "used_poses": root_q.get("used_poses"),
+                    **({"method": root_q["method"],
+                        "independent_axes_validated": root_q.get("independent_axes_validated")}
+                       if "method" in root_q else {}),
+                },
+                "installation": {
+                    "mode": (cal.quality_report.get("installation", {}).get("mode")
+                             if cal is not None else None),
+                    "local_inst_calibrated": bool(getattr(cal, "local_inst_calibrated", False)),
+                },
+                "shape": {k: v.get("after_gap_mm") for k, v in qr_shape.items()},
+            },
+        }
 
+    # ------------------------------------------------------------- teardown
     def shutdown(self) -> None:
+        self._loop_stop.set()
         if self.hand is not None:
-            self.hand.shutdown()
+            try:
+                self.hand.shutdown()  # 置 _flags.shutdown，loop() 转入 exited
+            except Exception:
+                pass
+            try:
+                self.hand._kill_switch.set()
+            except Exception:
+                pass
+            thread = getattr(self.hand, "_thread", None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2)
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=2)

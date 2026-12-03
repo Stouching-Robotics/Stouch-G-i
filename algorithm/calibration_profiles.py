@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 import json
+import sys
 from pathlib import Path
 
 from common.errors import CalibrationCompatibilityError
@@ -125,7 +126,11 @@ def resolve_calibration_profile(path, side, candidate_directories=None, *, catal
                 return CalibrationProfileResolution(requested, requested, 'embedded')
         return CalibrationProfileResolution(requested, requested, 'gesture')
     if candidate_directories is None:
-        candidate_directories = (requested.parent/'experiments', ROOT/'calibration/experiments')
+        local = requested.parent
+        if local.name.casefold() != 'experiments':
+            local = local / 'experiments'
+        app_root = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else ROOT
+        candidate_directories = (local, app_root / 'calibration' / 'experiments')
     matches = []
     source_validated = False
     for candidate in catalog._candidates(candidate_directories):
@@ -168,7 +173,12 @@ def resolve_calibration_profile(path, side, candidate_directories=None, *, catal
 
 
 def prepare_viewer_calibration(path, side):
-    """Validate the explicitly selected Friston file before the viewer connects."""
-    requested = Path(path).expanduser().resolve()
-    CalibrationProfileCatalog().validate(requested, side)
-    return requested
+    """Normal live-viewer entry: no device access, fitting or binding writes."""
+    result = resolve_calibration_profile(path, side)
+    if result.status == 'matched':
+        print(f'{side}: loaded matching wearing calibration {result.path.name}')
+    elif result.status == 'legacy':
+        print(f'{side}: legacy calibration remains compatible; calibrate once in this version to save wearing correction')
+    elif result.status == 'ambiguous':
+        print(f'{side}: multiple matching profiles; select the desired calibrated file explicitly')
+    return result.path

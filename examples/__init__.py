@@ -1,1 +1,1 @@
-"""Runnable examples for the Friston Python SDK."""
+"""Runnable examples for the MANO Python SDK."""

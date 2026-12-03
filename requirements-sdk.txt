@@ -1,6 +1,15 @@
-# Stouch glove SDK on CPython 3.10 x86-64.
+# CPython 3.10 x86-64. The MANO calibration path uses the CPU wheel.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 numpy==1.22.4
 scipy==1.11.4
+scikit-learn==1.5.2
+torch==2.3.0+cpu
+manotorch @ git+https://github.com/lixiny/manotorch.git@a2a70c591f91551078b7bb2af9b5d9f275b626e0
+chumpy==0.70
+deprecation==2.1.0
+polyscope==2.6.1
+python-statemachine==3.2.1
 loguru==0.7.3
 pydantic==2.13.4
 pyserial==3.5

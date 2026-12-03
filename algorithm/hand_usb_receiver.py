@@ -1,4 +1,4 @@
-"""USB CDC receiver shared by the Friston wizard and legacy hand adapters."""
+"""USB CDC receiver for hand calibration."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 from loguru import logger
 from scipy.spatial.transform import Rotation as R
 
-from algorithm.friston_rotations import correct_imu_quaternion_axes
+from algorithm.utils import correct_imu_quaternion_axes
 from algorithm.hand.safety import DeviceTimestampClock, QuaternionStreamFilter
 from common.datamodels import ImuMsg
 from common.ring_buffer import RingBuffer

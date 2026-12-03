@@ -1,11 +1,11 @@
-"""Open a single hand or a bimanual pair to read Friston poses and tactile scans."""
+"""Open one or two gloves for 21-point poses, tactile ADC and force reads."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sdk.calibration import find_latest_friston_calibration
+from sdk.calibration import find_latest_hand2mm_calibration
 from sdk.facade import make_bimanual, make_glove
 from sdk.glove import SDK_ROOT
 from common.types import BimanualConfig, GloveConfig, LINK_AUTO
@@ -32,14 +32,14 @@ def _resolve_calibration(side: str, calibration, calibration_dir) -> Path:
 
     Falling back to "newest" rather than a fixed filename matters because the
     calibration folder accumulates files from several tools -- see
-    :func:`sdk.calibration.find_latest_friston_calibration`.
+    :func:`sdk.calibration.find_latest_hand2mm_calibration`.
     """
 
     if calibration is not None:
         return Path(calibration).expanduser()
     folder = (Path(calibration_dir).expanduser() if calibration_dir is not None
               else default_calibration_dir())
-    return find_latest_friston_calibration(folder, side).expanduser()
+    return find_latest_hand2mm_calibration(folder, side).expanduser()
 
 
 def open_glove(

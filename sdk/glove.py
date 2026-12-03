@@ -7,11 +7,9 @@ The protected hand solver remains reachable only through ``HandSolver``.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import nullcontext
 import logging
 import math
-import copy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from queue import Empty, Full, Queue
 import sys
@@ -31,8 +29,7 @@ from sdk.mag import from_snapshot, mag_available, MagCalibrationDropMonitor
 from sdk.pressure_fit import PARAM_VERSION_WAIT_S
 from sdk.transport import LinkSpec, check_frame_side, make_raw_stream, resolve_link
 from sdk.types import HandFrame
-from sdk.force import fit_finger_force_matrix
-from sdk.force_codec import decode_force_parameters
+from sdk.force import ForceCalibrationResult, _ForceCalibrationSession, _force_for_scan
 from common.types import (
     LINK_AUTO, DeviceHealth, GloveConfig, GloveInfo, RawImuFrame,
     TactileFrame)
@@ -121,15 +118,6 @@ def _windowed_fps(entries: deque[tuple[float, int]],
     return (entries[-1][1] - entries[0][1]) / span
 
 
-@dataclass(frozen=True)
-class ForceCalibrationResult:
-    ok: bool
-    calibration: dict | None = None
-    data: bytes | None = None
-    error: str = ""
-    status: str = "unread"
-
-
 class _PoseQueue(Queue[HandFrame | None]):
     ended = False
     error: Exception | None = None
@@ -148,7 +136,7 @@ class _PoseQueue(Queue[HandFrame | None]):
         self.put_nowait(None)
 
 
-class GloveEngine:
+class GloveEngine(_ForceCalibrationSession):
     def __init__(self, config: GloveConfig,
                  queue_size: int = DEFAULT_QUEUE_FRAMES):
         self.config = config
@@ -196,24 +184,16 @@ class GloveEngine:
         self._started = False
         self._last_error: str | None = None
         self._last_tactile_error: str | None = None
-        self._force_revision = 0
-        self._force_session_id = uuid4().hex
-        self._force_connection_key = None
-        self._force_connection_id = None
-        self._force_baseline = None
-        self._force_baseline_id = None
-        self._force_baseline_revision = 0
-        self._force_generation = None
-        self._force_state = {"source": "unavailable", "status": "unread", "error": "", "calibration": None}
+        self._init_force_state()
 
-    def start(self) -> "GloveEngine":
+    def start(self, *, _raw_imu_sink=None) -> "GloveEngine":
         with self._lifecycle_lock:
             if self._started:
                 return self
             if self._stream is not None:
                 self._stop_stream()
             try:
-                self._start_stream()
+                self._start_stream(_raw_imu_sink)
             except BaseException:
                 try:
                     self._stop_stream()
@@ -222,12 +202,13 @@ class GloveEngine:
                 raise
             return self
 
-    def _start_stream(self) -> None:
+    def _start_stream(self, raw_imu_sink=None) -> None:
         with self._lock:
             self._queue = _PoseQueue(maxsize=self._queue.maxsize)
             self._force_session_id = uuid4().hex
             self._force_connection_key = None
             self._force_connection_id = None
+            self._force_read_lock = None
             self._clear_force_baseline()
             self._invalidate_force("unread")
             # A new transport can reuse generation 1; no old scan belongs to it.
@@ -245,6 +226,8 @@ class GloveEngine:
         self._resolved_port = self._link.port
         self.serial_number = self._link.serial_number
         self._stream = make_raw_stream(self._link)
+        if raw_imu_sink is not None:
+            self._stream._set_raw_imu_sink(raw_imu_sink)
         self._mag_drop_monitor = MagCalibrationDropMonitor()
         self._stop.clear()
         self._stream.start()
@@ -261,117 +244,6 @@ class GloveEngine:
             for thread in workers:
                 thread.start()
             self._started = True
-
-    def _invalidate_force(self, status="unread", error=""):
-        with self._lock:
-            self._force_revision += 1
-            self._force_generation = None
-            self._force_state = {"source": "unavailable", "status": status, "error": error, "calibration": None}
-
-    def _clear_force_baseline(self):
-        """Clear local baseline output state; caller holds _lock."""
-        self._force_baseline = None
-        self._force_baseline_id = None
-        self._force_baseline_revision += 1
-
-    def _sync_force_connection(self):
-        """Track live identity even while coefficients are absent or reading."""
-        stream = self._stream
-        transport = None if stream is None else stream._transport
-        key = ((transport, transport.connection_generation)
-               if self._started and not self._stop.is_set()
-               and transport is not None and transport.connected else None)
-        previous = self._force_connection_key
-        if (key is None and previous is None) or (
-                key is not None and previous is not None
-                and key[0] is previous[0] and key[1] == previous[1]):
-            return
-        self._force_connection_key = key
-        self._force_connection_id = (None if key is None else
-                                     f"{self._force_session_id}:{uuid4().hex}:{key[1]}")
-        self._clear_force_baseline()
-        if previous is not None:
-            self._invalidate_force("disconnected", "connection or parameters changed during read")
-
-    def _force_snapshot(self):
-        with self._lock:
-            self._sync_force_connection()
-            state = copy.deepcopy(self._force_state)
-            state.update(connection_id=self._force_connection_id,
-                         baseline_id=self._force_baseline_id,
-                         baseline_ready=self._force_baseline is not None)
-            return state
-
-    @property
-    def force_calibration_status(self):
-        return self._force_snapshot()
-
-    def set_force_baseline(self, baseline, *, connection_id=None, baseline_id=None) -> str | None:
-        """Apply a measured local baseline to this live connection, without I/O."""
-        with self._lock:
-            self._sync_force_connection()
-            if self._force_connection_id is None:
-                raise StreamClosedError("force baseline requires a started connected engine")
-            if not self.config.include_tactile:
-                raise ValueError("force baseline requires tactile input")
-            if connection_id is not None and connection_id != self._force_connection_id:
-                raise ValueError("force baseline connection_id is stale")
-            if baseline is None:
-                self._clear_force_baseline()
-                return None
-            measured = np.asarray(baseline, dtype=np.float64)
-            if (measured.shape != (16, 16) or not np.all(np.isfinite(measured))
-                    or np.any(measured < 0) or np.any(measured > 4095)):
-                raise ValueError("baseline must be a finite 16x16 ADC matrix in 0..4095")
-            if baseline_id is not None and not isinstance(baseline_id, str):
-                raise ValueError("baseline_id must be a string")
-            self._force_baseline = measured.astype(np.float32, copy=True)
-            self._force_baseline_id = uuid4().hex if baseline_id is None else baseline_id
-            self._force_baseline_revision += 1
-            return self._force_baseline_id
-
-    def read_force_calibration(self, *, timeout_s=5.0):
-        with self._lock:
-            self._sync_force_connection()
-            stream = self._stream
-            if not self._started or stream is None or self._stop.is_set():
-                return ForceCalibrationResult(False, error="engine is not started", status="disconnected")
-            if not self.config.include_tactile:
-                self._invalidate_force("no_tactile", "tactile is disabled")
-                return ForceCalibrationResult(False, error="tactile is disabled", status="no_tactile")
-            transport = stream._transport
-            if not transport.connected:
-                self._invalidate_force("disconnected", "transport is disconnected")
-                return ForceCalibrationResult(False, error="transport is disconnected", status="disconnected")
-            generation = transport.connection_generation
-            connection_id = self._force_connection_id
-            self._invalidate_force("reading")
-            revision = self._force_revision
-        try:
-            raw = transport.read_force_raw(timeout_s=max(0.0, float(timeout_s)), generation=generation)
-            data = raw.data
-            if not raw.ok:
-                result = ForceCalibrationResult(False, data=data, error=raw.message, status="timeout" if "answer" in raw.message or "sent no" in raw.message else "invalid")
-            elif not data or all(b == 0xff for b in data):
-                result = ForceCalibrationResult(False, data=data, error="parameter block is empty", status="empty")
-            else:
-                calibration = decode_force_parameters(data, expected_side=self.config.side)
-                result = ForceCalibrationResult(True, calibration=calibration, data=data, status="ready")
-        except Exception as exc:
-            result = ForceCalibrationResult(False, data=locals().get("data"), error=str(exc), status="invalid")
-        with self._lock:
-            self._sync_force_connection()
-            if (revision != self._force_revision or not self._started or self._stream is not stream
-                    or connection_id != self._force_connection_id or not transport.connected
-                    or transport.connection_generation != generation):
-                error = "connection or parameters changed during read"
-                # A completed old request must not overwrite a newer read or close.
-                if revision == self._force_revision:
-                    self._invalidate_force("disconnected", error)
-                return ForceCalibrationResult(False, data=result.data, error=error, status="disconnected")
-            self._force_generation = generation
-            self._force_state = {"source": "device" if result.ok else "unavailable", "status": result.status, "error": result.error, "calibration": copy.deepcopy(result.calibration)}
-        return result
 
     def _put_latest(self, frame: HandFrame) -> None:
         while True:
@@ -412,7 +284,9 @@ class GloveEngine:
         ``None``.
         """
 
-        return None if self._stream is None else self._stream.firmware_version
+        with self._lock, self._transport_state_lock():
+            stream = self._stream
+            return stream.firmware_version if stream is not None and stream.connected else None
 
     def _latency_ms(self) -> float | None:
         """Host<->device round trip, or ``None`` when the link cannot measure it."""
@@ -507,24 +381,14 @@ class GloveEngine:
                                    or self._tactile_connection_generation != current_generation
                                    or self._tactile_connection_id != force_state["connection_id"]
                                    else self._latest_tactile_raw.copy())
-                    tactile_fresh = self._take_tactile_freshness()
+                    tactile_fresh = self._take_tactile_freshness() and tactile_raw is not None
                     tactile_fps = self._tactile_fps
                     force_revision = self._force_revision
                     baseline_revision = self._force_baseline_revision
                     baseline = (None if self._force_baseline is None
                                 else self._force_baseline.copy())
-                force = None
-                force_status = force_state["status"]
-                force_error = force_state["error"]
-                if force_state["calibration"] is not None:
-                    if force_state["calibration"]["model"] == "delta_adc" and baseline is None:
-                        force_status = "no_baseline"
-                        force_error = "measured force baseline is unavailable"
-                    elif tactile_raw is None:
-                        force_status = "no_tactile"
-                    else:
-                        force = fit_finger_force_matrix(
-                            tactile_raw, self.config.side, force_state["calibration"], baseline=baseline)
+                force, force_status, force_error = _force_for_scan(
+                    tactile_raw, self.config.side, force_state, baseline)
                 frame = HandFrame(
                     force_n=force,
                     force_source=force_state["source"],
@@ -538,7 +402,6 @@ class GloveEngine:
                     imu_valid=keypoints.valid_mask,
                     sensor_age_s=keypoints.sensor_age_s,
                     joints_raw_m=keypoints.joints_m,
-                    joint_xyzw=keypoints.joint_xyzw,
                     joints_smoothed_m=smoothed,
                     tactile_raw=tactile_raw,
                     tactile_fresh=tactile_fresh,
@@ -592,10 +455,6 @@ class GloveEngine:
         self._stop.set()
         self._latest = None
         self._queue.finish(exc)
-
-    def _transport_state_lock(self):
-        transport = None if self._stream is None else self._stream._transport
-        return getattr(transport, "_state_lock", nullcontext())
 
     def _generation_is_current(self, generation: int | None) -> bool:
         if generation is None:
@@ -654,16 +513,16 @@ class GloveEngine:
                     stream, _FRAME_WAIT_S):
                 if self._stop.is_set():
                     break
-                with self._lock:
-                    state = self._force_snapshot()
+                with self._lock, self._transport_state_lock():
                     if self._stream is not owner:
                         break
+                    self._sync_force_connection()
                     generation = getattr(tactile_frame, "_connection_generation", None)
-                    if state["connection_id"] is None or generation != owner._transport.connection_generation:
+                    if self._force_connection_id is None or generation != owner._transport.connection_generation:
                         continue
                     self._latest_tactile_raw = tactile_frame.samples.copy()
                     self._tactile_connection_generation = generation
-                    self._tactile_connection_id = state["connection_id"]
+                    self._tactile_connection_id = self._force_connection_id
                     self._tactile_generation += 1
                     self._tactile_fps = self._note_tactile_scan(
                         time.monotonic())
@@ -709,16 +568,20 @@ class GloveEngine:
     def _current_force_frame(self, frame):
         if frame is None:
             return None
-        with self._lock:
+        with self._lock, self._transport_state_lock():
             state = self._force_snapshot()
             connection_id = getattr(frame, "_force_connection_id", None)
-            if (getattr(frame, "_force_revision", None) != self._force_revision
+            # Explicit reads can advance the device revision while the same
+            # reference coefficients remain active on this connection.
+            if (frame.force_source != state["source"]
+                    or (state["source"] != "reference"
+                        and getattr(frame, "_force_revision", None) != self._force_revision)
                     or connection_id != state["connection_id"]
                     or getattr(frame, "_force_baseline_revision", None) != self._force_baseline_revision):
                 source, status, error = state["source"], state["status"], state["error"]
                 if connection_id is None or connection_id != state["connection_id"]:
                     source, status, error = "unavailable", "disconnected", "frame belongs to a previous connection"
-                elif (state["calibration"] is not None
+                elif (state["source"] == "device" and state["calibration"] is not None
                       and state["calibration"]["model"] == "delta_adc"
                       and not state["baseline_ready"]):
                     status, error = "no_baseline", "measured force baseline is unavailable"
@@ -838,6 +701,7 @@ class GloveEngine:
             self._frame_times.clear()
             self._force_connection_key = None
             self._force_connection_id = None
+            self._force_read_lock = None
             self._clear_force_baseline()
             self._invalidate_force("disconnected", "engine closed")
         # The raw reads can auto-start their transport. Let the workers leave
@@ -888,6 +752,9 @@ class Glove:
     def start(self) -> "Glove":
         self._impl.start()
         return self
+
+    def _start_with_raw_imu_sink(self, sink) -> None:
+        self._impl.start(_raw_imu_sink=sink)
 
     def read(self, timeout: float | None = None) -> HandFrame:
         return self._impl.read(timeout)

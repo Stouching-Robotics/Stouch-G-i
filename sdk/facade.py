@@ -1,4 +1,4 @@
-"""Construct the user edition facades for Friston poses and tactile scans."""
+"""Construct the user edition facades for 21-keypoint poses and tactile scans."""
 
 from __future__ import annotations
 

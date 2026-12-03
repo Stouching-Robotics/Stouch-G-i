@@ -37,7 +37,7 @@ from sdk.user_facade import (
     UserHandFrame as HandFrame,
 )
 
-__version__ = "2.4.1"
+__version__ = "2.5.3"
 
 
 def get_version() -> str:
@@ -54,7 +54,6 @@ def __getattr__(name: str):
 
 
 _INTERFACE_MODULES = {
-    "load_skeleton": "sdk.friston",
     "open_glove": "sdk.api",
     "open_bimanual": "sdk.api",
     "open_raw_glove": "sdk.transport",
@@ -64,7 +63,7 @@ _INTERFACE_MODULES = {
 __all__ = [
     "__version__",
     "get_version",
-    "open_glove", "open_bimanual", "load_skeleton",
+    "open_glove", "open_bimanual",
     "open_raw_glove", "open_pose_processor", "RawImuFrame", "KeypointFrame",
     "Glove", "BimanualGlove",
     "GloveConfig", "BimanualConfig", "GloveInfo",

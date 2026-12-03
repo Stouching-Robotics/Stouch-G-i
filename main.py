@@ -13,9 +13,9 @@ the old ``python -m apps.entrypoint <app>``::
     python main.py live_3d
     python main.py replay data/.../chunk-000.parquet
 
-The SDK exposes the solved pose as ``frame.joint_xyzw``, along with tactile ADC
-and force in newtons. Derive 21 keypoint positions in metres with
-``sdk.load_skeleton(frame.side).keypoints_m(frame.joint_xyzw)``.
+The SDK exposes solved 21-point hand positions, tactile ADC values,
+and force in newtons. The viewer displays the corresponding MANO mesh
+when it is available from the SDK.
 
 Any other leading argument is forwarded to the live-3D viewer together with
 ``--select-calibration``.

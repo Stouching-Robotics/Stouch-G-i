@@ -127,7 +127,9 @@ def _usb_priority_note(kind: str, ports) -> str:
     return ""
 
 
-def resolve_link(config: GloveConfig | _RawLinkConfig, link: str | None = None) -> LinkSpec:
+def resolve_link(
+    config: GloveConfig | _RawLinkConfig, link: str | None = None, *, probe_firmware: bool = True,
+) -> LinkSpec:
     """Resolve one hand to a concrete link, wired or Bluetooth.
 
     ``link`` defaults to :attr:`GloveConfig.link`.  ``"auto"`` looks for the
@@ -177,7 +179,7 @@ def resolve_link(config: GloveConfig | _RawLinkConfig, link: str | None = None) 
     # Through the shared prober: it runs the ports in parallel and caches the
     # answers for the process, so a silent link costs one timeout rather than
     # one per lookup (see glove_io/device_registry.probe_link_sides).
-    named = probe_link_sides(ports)
+    named = probe_link_sides(ports) if probe_firmware else {}
 
     def link_side(port) -> str | None:
         return named.get(str(port.device)) or (
@@ -205,6 +207,10 @@ def resolve_link(config: GloveConfig | _RawLinkConfig, link: str | None = None) 
                        else BOUND_BY_BINDING)
         return _spec_from_port(chosen, kind, resolved_by,
                                _usb_priority_note(kind, ports))
+
+    if not probe_firmware:
+        raise DeviceNotFoundError(
+            f"No bound {config.side} glove link was found. Select a port or serial number.")
 
     # 2) Nothing bound yet: let the firmware's hand marker identify the link.
     #    A Bluetooth dongle hides the glove behind it, so the dongle's own
@@ -299,6 +305,17 @@ def make_raw_stream(
     )
 
 
+def _make_resolved_raw_stream(
+    config: _RawLinkConfig, port: str | None, *, probe_firmware: bool = True,
+) -> tuple[LinkSpec, RawImuStream]:
+    link = (_resolve_explicit_port(config, port) if port is not None else
+            resolve_link(config, probe_firmware=probe_firmware))
+    if port is not None or not link.serial_number:
+        return link, make_raw_stream(
+            link, resolve_port=lambda generation: _check_explicit_port(link, generation))
+    return link, make_raw_stream(link)
+
+
 def check_frame_side(side: str, link: LinkSpec, firmware: str | None) -> None:
     reported_side = firmware_hand_side(firmware) if firmware is not None else None
     if reported_side is not None and reported_side != side:
@@ -369,16 +386,8 @@ class _RawGlove:
             if self._closed:
                 raise StreamClosedError("raw glove is closed")
             if self._stream is None:
-                if self._requested_port is None:
-                    link = resolve_link(self._config)
-                else:
-                    link = _resolve_explicit_port(self._config, self._requested_port)
-                if self._requested_port is not None or not link.serial_number:
-                    self._stream = make_raw_stream(
-                        link, resolve_port=lambda generation: _check_explicit_port(link, generation))
-                else:
-                    self._stream = make_raw_stream(link)
-                self._link = link
+                self._link, self._stream = _make_resolved_raw_stream(
+                    self._config, self._requested_port)
                 try:
                     self._stream.start()
                 except BaseException:

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 import threading
 import time
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Literal
 from uuid import uuid4
 
 import numpy as np
@@ -174,6 +174,7 @@ class _PendingRawParamAck:
     subcommand: int
     event: threading.Event
     result: UsbRawParamAck | None = None
+    packet_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -238,14 +239,18 @@ class PressureFitWriteOutcome:
     message: str = ""
 
 
+_RawParamFailure = Literal["busy", "disconnected", "invalid", "timeout", "no_ack"]
+
+
 @dataclass(frozen=True)
 class RawParamReadOutcome:
-    """Result of the current ``0x51/0x02`` raw-block read."""
+    """Raw-block result. ``no_ack`` means a complete command timed out awaiting its ACK."""
 
     ok: bool
     data: bytes | None = None
     ack: UsbRawParamAck | None = None
     message: str = ""
+    failure: _RawParamFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -464,10 +469,13 @@ class _UsbSensorTransport:
         self.tactile_queue: Queue[TactileFrame] = Queue(
             maxsize=max(2, int(tactile_queue_size)))
         self.status_callback = status_callback
+        self._raw_imu_sink: Callable[[RawImuFrame], None] | None = None
         self.stop_event = threading.Event()
         self._owner_lock = threading.RLock()
         self.thread: threading.Thread | None = None
         self._cancel_thread: threading.Thread | None = None
+        self._close_thread: threading.Thread | None = None
+        self._serial_close_error: str | None = None
         self.active_port: str | None = None
         self.connected = False
         self.connection_generation = 0
@@ -582,15 +590,25 @@ class _UsbSensorTransport:
         try:
             ack = decode_raw_param_ack_payload(payload)
         except ValueError as exc:
-            self._set_status("error", f"invalid raw parameter ack: {exc}")
+            error = f"invalid raw parameter ack: {exc}"
+            self._note_raw_param_packet_error(error)
+            self._set_status("error", error)
             return
         with self._raw_param_lock:
             pending = self._pending_raw_param
             if pending is None or ack.subcommand != pending.subcommand:
+                if pending is not None:
+                    pending.packet_error = (f"raw parameter acknowledgement subcommand mismatch: "
+                                            f"expected {pending.subcommand:#04x}, received {ack.subcommand:#04x}")
                 self.param_unmatched += 1
                 return
             pending.result = ack
             pending.event.set()
+
+    def _note_raw_param_packet_error(self, error: str) -> None:
+        with self._raw_param_lock:
+            if self._pending_raw_param is not None:
+                self._pending_raw_param.packet_error = error
 
     def _set_status(self, value: str, error: str | None = None) -> None:
         callback = None
@@ -629,11 +647,10 @@ class _UsbSensorTransport:
 
     def start(self) -> None:
         with self._owner_lock:
-            if self.thread is not None:
-                if self.stop_event.is_set():
-                    raise StreamClosedError("USB transport shutdown is pending")
-                if self.thread.is_alive():
-                    return
+            if self.stop_event.is_set() and (self.thread is not None or self._close_thread is not None):
+                raise StreamClosedError("USB transport shutdown is pending")
+            if self.thread is not None and self.thread.is_alive():
+                return
             with self._state_lock:
                 if self._serial_handle is not None:
                     raise StreamClosedError("USB transport still owns its serial handle")
@@ -654,7 +671,8 @@ class _UsbSensorTransport:
             if (reader is not None and reader.is_alive()
                     and (self._cancel_thread is None or not self._cancel_thread.is_alive())):
                 with self._state_lock:
-                    cancel_read = getattr(self._serial_handle, "cancel_read", None)
+                    cancel_read = (getattr(self._serial_handle, "cancel_read", None)
+                                   if self.connected else None)
                 if callable(cancel_read):
                     # A driver can stall in cancel_read too. Give both threads
                     # the same deadline and keep ownership until they finish.
@@ -668,13 +686,23 @@ class _UsbSensorTransport:
                     else:
                         self._cancel_thread = cancel
             cancel = self._cancel_thread
+            closer = self._close_thread
+            if not any(owner is not None and owner.is_alive() for owner in (reader, cancel, closer)):
+                with self._state_lock:
+                    handle = self._serial_handle
+                if handle is not None:
+                    closer = threading.Thread(
+                        target=self._close_serial_handle, args=(handle,),
+                        name="stouch-usb-close-retry", daemon=True)
+                    closer.start()
+                    self._close_thread = closer
             self._fail_pending_pings()
             self._fail_pending_param()
             self._version_event.set()
 
         # Keep the owner references while waiting, without holding locks that
         # the reader can need on exit.
-        for owner in (reader, cancel):
+        for owner in (reader, cancel, closer):
             if owner is not None and owner is not threading.current_thread():
                 owner.join(timeout=max(0.0, deadline - time.monotonic()))
 
@@ -682,14 +710,17 @@ class _UsbSensorTransport:
             if self.thread is not reader:
                 return  # A concurrent stop reaped this reader.
             pending = any(owner is not None and owner.is_alive()
-                          for owner in (reader, self._cancel_thread))
+                          for owner in (reader, self._cancel_thread, self._close_thread))
             error = None
             if pending or self._serial_handle is not None:
                 port = self.active_port or self.requested_port or "USB"
                 error = f"USB transport on {port} did not stop; serial ownership retained"
+                if self._serial_close_error:
+                    error += f" ({self._serial_close_error})"
             else:
                 self.thread = None
                 self._cancel_thread = None
+                self._close_thread = None
                 self.connected = False
             status = "error" if error else "stopped"
             changed = (status, error) != (self.last_status, self.last_error)
@@ -708,6 +739,27 @@ class _UsbSensorTransport:
             # The read may have already completed or the driver may reject
             # cancellation. The reader still owns the handle and its cleanup.
             pass
+
+    def _close_serial_handle(self, handle) -> bool:
+        with self._state_lock:
+            self.connected = False
+        self._fail_pending_pings()
+        self._fail_pending_param()
+        try:
+            handle.close()
+        except Exception as exc:
+            error = f"serial close failed: {exc}"
+            with self._state_lock:
+                self._serial_handle = handle
+                self._serial_close_error = error
+            self.stop_event.set()
+            self._set_status("error", error)
+            return False
+
+        with self._state_lock:
+            self._serial_handle = None
+            self._serial_close_error = None
+        return True
 
     def _maybe_probe_latency(self) -> None:
         """Send a latency probe on schedule, if the firmware understands one.
@@ -806,8 +858,11 @@ class _UsbSensorTransport:
         try:
             ack = decode_param_ack_payload(payload)
         except ValueError as exc:
-            self._set_status("error", f"invalid parameter ack: {exc}")
+            error = f"invalid parameter ack: {exc}"
+            self._note_raw_param_packet_error(error)
+            self._set_status("error", error)
             return
+        self._note_raw_param_packet_error("received a legacy acknowledgement for a raw parameter command")
         with self._param_lock:
             pending = self._pending_param
             if (pending is None
@@ -900,36 +955,50 @@ class _UsbSensorTransport:
                     self._pending_param = None
 
     def _send_raw_param_command(
-            self, command: bytes, timeout_s: float = PARAM_ACK_TIMEOUT_S, *, allow_unknown: bool = False,
-    ) -> UsbRawParamAck | None:
-        """Send one compact whole-block command and await its 8-byte ack."""
+            self, command: bytes, timeout_s: float = PARAM_ACK_TIMEOUT_S, *,
+            allow_unknown: bool = False, expected_generation: int | None = None,
+    ) -> tuple[UsbRawParamAck | None, str, _RawParamFailure | None]:
+        """Send one compact command and classify failures at the wire boundary."""
 
         with self._state_lock:
             handle = self._serial_handle
             version = self.firmware_version
-        if handle is None:
-            return None
+            generation = self.connection_generation
+            if (handle is None or not self.connected or self.stop_event.is_set()
+                    or (expected_generation is not None and generation != expected_generation)):
+                return None, "connection changed", "disconnected"
         if not allow_unknown and (version is None or not supports_pressure_fit_params(version)):
-            return None
-        if self.stop_event.is_set():
-            return None
-        pending = _PendingRawParamAck(
-            subcommand=command[3], event=threading.Event())
-        with self._raw_param_lock:
-            self._pending_raw_param = pending
+            return None, "firmware does not support raw parameter commands", "invalid"
+        pending = _PendingRawParamAck(subcommand=command[3], event=threading.Event())
         try:
-            with self._write_lock:
-                handle.write(command)
-        except Exception as exc:
-            with self._raw_param_lock:
-                if self._pending_raw_param is pending:
-                    self._pending_raw_param = None
-            self._set_status("error", f"raw parameter command write failed: {exc}")
-            return None
-        try:
-            if not pending.event.wait(max(0.0, float(timeout_s))):
-                return None
-            return pending.result
+            try:
+                with self._write_lock:
+                    with self._state_lock, self._raw_param_lock:
+                        if (self.stop_event.is_set() or not self.connected
+                                or self._serial_handle is not handle or self.connection_generation != generation):
+                            return None, "connection changed", "disconnected"
+                        self._pending_raw_param = pending
+                    written = handle.write(command)
+                if written != len(command):
+                    raise OSError(f"wrote {written} of {len(command)} bytes")
+            except Exception as exc:
+                error = f"raw parameter command write failed: {exc}"
+                self._set_status("error", error)
+                return None, error, "invalid"
+
+            wait_s = max(0.0, float(timeout_s))
+            expired = not pending.event.wait(wait_s)
+            with self._state_lock, self._raw_param_lock:
+                if (self.stop_event.is_set() or not self.connected
+                        or self._serial_handle is not handle or self.connection_generation != generation
+                        or self._pending_raw_param is not pending):
+                    return None, "connection changed", "disconnected"
+                if pending.result is not None:
+                    return pending.result, "", None
+                if pending.packet_error:
+                    return None, pending.packet_error, "invalid"
+                failure = "no_ack" if expired and wait_s > 0 else "timeout"
+                return None, "no answer", failure
         finally:
             with self._raw_param_lock:
                 if self._pending_raw_param is pending:
@@ -1066,17 +1135,23 @@ class _UsbSensorTransport:
     def _run_raw_param_command(
             self, command: bytes, *, timeout_s: float,
             attempts: int = PARAM_COMMAND_ATTEMPTS, allow_unknown: bool = False,
-    ) -> tuple[UsbRawParamAck | None, str]:
+            expected_generation: int | None = None,
+    ) -> tuple[UsbRawParamAck | None, str, _RawParamFailure | None]:
         """Send one compact command until its 8-byte ack arrives."""
 
-        for _ in range(max(1, int(attempts))):
-            ack = self._send_raw_param_command(command, timeout_s=timeout_s, allow_unknown=allow_unknown)
-            if ack is None:
-                continue
-            if ack.ok:
-                return ack, ""
-            return None, f"device rejected the raw parameter command: {ack.status_name}"
-        return None, f"no answer after {max(1, int(attempts))} attempts"
+        count = max(1, int(attempts))
+        failure = None
+        for _ in range(count):
+            ack, problem, failure = self._send_raw_param_command(
+                command, timeout_s=timeout_s, allow_unknown=allow_unknown,
+                expected_generation=expected_generation)
+            if ack is not None:
+                if ack.ok:
+                    return ack, "", None
+                return None, f"device rejected the raw parameter command: {ack.status_name}", "invalid"
+            if failure not in ("no_ack", "timeout"):
+                return None, problem, failure
+        return None, f"no answer after {count} attempts", failure
 
     def _param_version_problem(self) -> str | None:
         """Why the v1.2.16 parameter commands cannot be used, or ``None``.
@@ -1186,18 +1261,27 @@ class _UsbSensorTransport:
     def read_force_raw(self, *, timeout_s, generation):
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         if not self._param_command_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            return RawParamReadOutcome(ok=False, message="no answer: parameter channel busy")
+            return RawParamReadOutcome(ok=False, message="parameter channel busy", failure="busy")
         try:
             if self.stop_event.is_set() or not self.connected or self.connection_generation != generation:
-                return RawParamReadOutcome(ok=False, message="connection changed")
+                return RawParamReadOutcome(ok=False, message="connection changed", failure="disconnected")
             remaining = max(0.0, deadline - time.monotonic())
-            return self.read_raw_param_block(timeout_s=remaining / 2, attempts=1, allow_unknown=True)
+            if remaining == 0:
+                return RawParamReadOutcome(ok=False, message="no time left to read parameters", failure="timeout")
+            result = self.read_raw_param_block(timeout_s=remaining / 2, attempts=1, allow_unknown=True,
+                                               expected_generation=generation)
+            with self._state_lock:
+                if self.stop_event.is_set() or not self.connected or self.connection_generation != generation:
+                    return RawParamReadOutcome(ok=False, data=result.data, message="connection changed",
+                                               failure="disconnected")
+            return result
         finally:
             self._param_command_lock.release()
 
     def read_raw_param_block(
             self, *, timeout_s: float = 5.0,
             attempts: int = PARAM_COMMAND_ATTEMPTS, allow_unknown: bool = False,
+            expected_generation: int | None = None,
     ) -> RawParamReadOutcome:
         """Read the current firmware's opaque parameter block.
 
@@ -1209,30 +1293,35 @@ class _UsbSensorTransport:
         with self._param_command_lock:
             problem = None if allow_unknown else self._param_version_problem()
             if problem is not None:
-                return RawParamReadOutcome(ok=False, message=problem)
+                return RawParamReadOutcome(ok=False, message=problem, failure="invalid")
             with self._raw_param_lock:
                 baseline = (self._raw_param_frame[0]
                             if self._raw_param_frame is not None else object())
             command = encode_raw_param_command(PARAM_SUBCMD_READ_SET)
-            ack, problem = self._run_raw_param_command(
-                command, timeout_s=timeout_s, attempts=attempts, allow_unknown=allow_unknown)
+            ack, problem, failure = self._run_raw_param_command(
+                command, timeout_s=timeout_s, attempts=attempts, allow_unknown=allow_unknown,
+                expected_generation=expected_generation)
             if ack is None:
-                return RawParamReadOutcome(ok=False, message=problem)
+                if failure == "no_ack":
+                    with self._raw_param_lock:
+                        if self._raw_param_frame is not None and self._raw_param_frame[0] is not baseline:
+                            problem, failure = "received raw parameter data without an acknowledgement", "invalid"
+                return RawParamReadOutcome(ok=False, message=problem, failure=failure)
             data = self._wait_raw_param_frame(
                 baseline, timeout_s=timeout_s)
             if data is None:
                 return RawParamReadOutcome(
-                    ok=False, ack=ack,
+                    ok=False, ack=ack, failure="timeout",
                     message="device acknowledged the read but sent no type-0x06 raw block")
             if ack.length != len(data):
                 return RawParamReadOutcome(
-                    ok=False, data=data, ack=ack,
+                    ok=False, data=data, ack=ack, failure="invalid",
                     message=(f"raw block length mismatch: ack says {ack.length} bytes, "
                              f"type-0x06 carries {len(data)} bytes"))
             actual_crc = pressure_fit_crc32(data)
             if ack.crc32 not in (0, actual_crc):
                 return RawParamReadOutcome(
-                    ok=False, data=data, ack=ack,
+                    ok=False, data=data, ack=ack, failure="invalid",
                     message=(f"raw block CRC32 mismatch: ack says 0x{ack.crc32:08X}, "
                              f"received data calculates 0x{actual_crc:08X}"))
             return RawParamReadOutcome(ok=True, data=data, ack=ack)
@@ -1252,7 +1341,7 @@ class _UsbSensorTransport:
                     ok=False, length=len(data), crc32=crc32, message=problem)
             command = encode_raw_param_command(
                 PARAM_SUBCMD_WRITE_SHARD, data, crc32=crc32)
-            ack, problem = self._run_raw_param_command(
+            ack, problem, _ = self._run_raw_param_command(
                 command, timeout_s=timeout_s, attempts=attempts)
             if ack is None:
                 return RawParamWriteOutcome(
@@ -1430,6 +1519,8 @@ class _UsbSensorTransport:
                         # Parameters and version must be announced again even
                         # when the same USB identity reconnects.
                         self._fit_cache.reset()
+                        with self._raw_param_lock:
+                            self._raw_param_frame = None
                         self.firmware_version = None
                         self._version_event.clear()
                     self._set_status("connected", None)
@@ -1438,14 +1529,8 @@ class _UsbSensorTransport:
                     self._set_status("error", str(exc))
                     break
                 except (OSError, serial.SerialException) as exc:
-                    with self._state_lock:
-                        self.connected = False
-                        self._serial_handle = None
-                    if serial_handle is not None:
-                        try:
-                            serial_handle.close()
-                        except (OSError, serial.SerialException):
-                            pass
+                    if serial_handle is not None and not self._close_serial_handle(serial_handle):
+                        return
                     self._set_status("waiting", f"cannot open serial port: {exc}")
                     serial_handle = None
                     self.stop_event.wait(0.5)
@@ -1471,15 +1556,8 @@ class _UsbSensorTransport:
                 data = _read_available(serial_handle)
             except (OSError, serial.SerialException) as exc:
                 self._set_status("disconnected", f"serial read failed: {exc}")
-                with self._state_lock:
-                    self.connected = False
-                    self._serial_handle = None
-                self._fail_pending_pings()
-                self._fail_pending_param()
-                try:
-                    serial_handle.close()
-                except Exception:
-                    pass
+                if not self._close_serial_handle(serial_handle):
+                    return
                 serial_handle = None
                 self.stop_event.wait(0.2)
                 continue
@@ -1487,7 +1565,10 @@ class _UsbSensorTransport:
             # Time-driven, so it still fires on a link that is idle right now.
             self._maybe_probe_latency()
 
+            parse_errors = (parser.crc_errors, parser.length_errors)
             wire_frames = parser.feed(data) if data else []
+            if parse_errors != (parser.crc_errors, parser.length_errors):
+                self._note_raw_param_packet_error("invalid wire frame while waiting for parameter acknowledgement")
             if wire_frames:
                 last_valid_frame_s = time.monotonic()
             for wire_frame in wire_frames:
@@ -1526,6 +1607,8 @@ class _UsbSensorTransport:
                         object.__setattr__(imu_frame, "_wire_firmware_version", wire_frame.version)
                         object.__setattr__(imu_frame, "_connection_generation", self.connection_generation)
                         object.__setattr__(imu_frame, "_stream_id", self._stream_id)
+                        if self._raw_imu_sink is not None:
+                            self._raw_imu_sink(imu_frame)
                         _put_latest(self.imu_queue, imu_frame)
                     elif wire_frame.message_type == USB_TYPE_ADC_MATRIX:
                         # The 0x03 stream is three tiers on one type on a
@@ -1564,6 +1647,7 @@ class _UsbSensorTransport:
                                 host_enqueue_us=_latency_stamp(),
                             )
                             object.__setattr__(tactile_frame, "_connection_generation", self.connection_generation)
+                            object.__setattr__(tactile_frame, "_wire_firmware_version", wire_frame.version)
                             _put_latest(self.tactile_queue, tactile_frame)
                     elif wire_frame.message_type == USB_TYPE_DELAY_RESPONSE:
                         self._resolve_ping(wire_frame.payload)
@@ -1606,15 +1690,8 @@ class _UsbSensorTransport:
                 # until a physical unplug/replug.  Reopen only this COM handle;
                 # the explicit toolbar action remains available when a person
                 # deliberately wants a hardware reboot.
-                with self._state_lock:
-                    self.connected = False
-                    self._serial_handle = None
-                self._fail_pending_pings()
-                self._fail_pending_param()
-                try:
-                    serial_handle.close()
-                except Exception:
-                    pass
+                if not self._close_serial_handle(serial_handle):
+                    return
                 serial_handle = None
                 parser.reset()
                 next_recovery_s = now_s + BT_RECOVERY_COOLDOWN_S
@@ -1622,15 +1699,7 @@ class _UsbSensorTransport:
                 continue
 
         if serial_handle is not None:
-            try:
-                serial_handle.close()
-            except Exception:
-                pass
-        with self._state_lock:
-            self.connected = False
-            self._serial_handle = None
-        self._fail_pending_pings()
-        self._fail_pending_param()
+            self._close_serial_handle(serial_handle)
 
 
 class RawImuStream:
@@ -1666,6 +1735,10 @@ class RawImuStream:
             expected_serial=_expected_serial,
             resolve_port=_resolve_port,
         )
+
+    def _set_raw_imu_sink(self, sink: Callable[[RawImuFrame], None]) -> None:
+        """Install the desktop's packet sink before starting the reader."""
+        self._transport._raw_imu_sink = sink
 
     def start(self) -> "RawImuStream":
         self._transport.start()

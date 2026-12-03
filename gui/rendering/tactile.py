@@ -42,9 +42,14 @@ FINGER_CELL = 16
 GAP = 15
 
 
+def palm_out_column(column: int, width: int) -> int:
+    """Map between the old matrix column and the palm-out display column."""
+    return width - 1 - column
+
+
 def render_hand(data: np.ndarray, mirror: bool = False,
                 side: str = "right") -> np.ndarray:
-    """Render one pressure matrix as the compact live-view hand panel."""
+    """Render the hand panel palm-out with the existing side mirror convention."""
 
     values = np.asarray(data, np.float32).reshape(16, 16)
     values = np.maximum(0, values)
@@ -55,6 +60,7 @@ def render_hand(data: np.ndarray, mirror: bool = False,
     )[0]
     regions = HAND_REGIONS_RIGHT if side == "right" else HAND_REGIONS_LEFT
     canvas = np.full((HAND_H, HAND_W, 3), (40, 30, 24), dtype=np.uint8)
+    flip_x = not mirror
     # Fingers render upright (taller than wide): rotate only when the finger
     # region is taller than it is wide in matrix space.  The current layouts
     # are 3 rows x 4 cols, so no rotation is applied.
@@ -93,9 +99,12 @@ def render_hand(data: np.ndarray, mirror: bool = False,
                     x_index, y_index = column_index, len(rows) - 1 - row_index
                 else:
                     x_index, y_index = row_index, column_index
+                # V1.7 keeps the left finger triplets in canonical X order.
+                if side == "left" and name != "palm":
+                    x_index = palm_out_column(x_index, block_width // cell)
                 x1, y1 = sx + x_index * cell, sy + y_index * cell
                 x2, y2 = x1 + cell, y1 + cell
-                if mirror:
+                if flip_x:
                     x1, x2 = HAND_W - x2, HAND_W - x1
                 cv2.rectangle(canvas, (x1, y1), (x2, y2),
                               (blue, green, red), -1)
@@ -107,7 +116,7 @@ def render_hand(data: np.ndarray, mirror: bool = False,
                                 text_color, 1, cv2.LINE_AA)
                 cv2.rectangle(canvas, (x1, y1), (x2, y2), (105, 115, 140), 1)
         label_x = sx + max(0, (block_width - 28) // 2)
-        if mirror:
+        if flip_x:
             label_x = (HAND_W - (sx + block_width)
                        + max(0, (block_width - 28) // 2))
         cv2.putText(
@@ -130,7 +139,7 @@ GRID_H = GRID_MARGIN + 16 * GRID_CELL + 4
 
 
 def render_grid(data: np.ndarray, cell: int = GRID_CELL) -> np.ndarray:
-    """Render the full 16x16 matrix with row/column indices.
+    """Render the full palm-out 16x16 matrix with physical indices.
 
     Complement to :func:`render_hand`: the hand view hides the cells outside
     the six hand regions (row 15 and columns 13-15 on the left-hand layout,
@@ -145,9 +154,10 @@ def render_grid(data: np.ndarray, cell: int = GRID_CELL) -> np.ndarray:
     canvas = np.full((GRID_H, GRID_W, 3), (40, 30, 24), np.uint8)
     for row in range(16):
         for col in range(16):
+            display_col = palm_out_column(col, 16)
             color_index = int(min(255, float(values[row, col]) / vmax * 255))
             blue, green, red = (int(x) for x in lut[color_index])
-            x0, y0 = GRID_MARGIN + col * cell, GRID_MARGIN + row * cell
+            x0, y0 = GRID_MARGIN + display_col * cell, GRID_MARGIN + row * cell
             cv2.rectangle(canvas, (x0, y0), (x0 + cell, y0 + cell),
                           (blue, green, red), -1)
             luminance = 0.299 * red + 0.587 * green + 0.114 * blue
@@ -157,9 +167,10 @@ def render_grid(data: np.ndarray, cell: int = GRID_CELL) -> np.ndarray:
                         cv2.FONT_HERSHEY_PLAIN, 0.35, text_color, 1, cv2.LINE_AA)
             cv2.rectangle(canvas, (x0, y0), (x0 + cell, y0 + cell),
                           (105, 115, 140), 1)
-    for col in range(16):
+    for display_col in range(16):
+        col = palm_out_column(display_col, 16)
         cv2.putText(canvas, str(col),
-                    (GRID_MARGIN + col * cell + cell // 2 - 4, GRID_MARGIN - 8),
+                    (GRID_MARGIN + display_col * cell + cell // 2 - 4, GRID_MARGIN - 8),
                     cv2.FONT_HERSHEY_PLAIN, 0.6, (200, 200, 200), 1, cv2.LINE_AA)
     for row in range(16):
         cv2.putText(canvas, str(row),

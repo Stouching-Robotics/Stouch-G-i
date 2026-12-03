@@ -1,4 +1,4 @@
-"""Scripted session adapter over the Friston wearing calibration workflow."""
+"""Scripted session adapter over the HAND2mm wearing calibration workflow."""
 
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ class ImuCalibratorEngine:
         # guided capture now includes the solve, so acknowledge it once
         # without another capture, solve, or completion marker.
         if step_id == "fist_compute":
-            if not {"fist_capture", "contact_compute"}.issubset(self._completed):
+            if "fist_capture" not in self._completed:
                 raise CalibrationError("Run fist_capture; it now includes fist calculation")
             return CalibrationStepResult("fist_compute", True,
                                          "Fist calculation was included in fist_capture")

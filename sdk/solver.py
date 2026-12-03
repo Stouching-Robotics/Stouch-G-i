@@ -1,7 +1,8 @@
-"""Public offline 16-IMU to Friston 21-joint solver."""
+"""Public offline 16-IMU to HAND2mm 21-keypoint solver."""
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from threading import RLock
 
@@ -26,7 +27,8 @@ class HandSolver:
         return self._impl.side
 
     def neutral_joints(self) -> np.ndarray:
-        return self._impl.neutral_joints()
+        with self._stream_lock:
+            return self._impl.neutral_joints()
 
     def set_root_limits_enabled(self, enabled: bool) -> None:
         """Enable four-finger twist/spread and flexion limits (default True)."""
@@ -47,7 +49,13 @@ class HandSolver:
     @property
     def pose_recording_metadata(self) -> dict:
         """Snapshot the selected solver mode/profile for replay provenance."""
-        return self._impl.pose_recording_metadata
+        shape = self._impl.hand_config.param_shape_calib
+        shape = shape if isinstance(shape, dict) else {}
+        return {
+            "pose_postprocess": self.backend.get("pose_postprocess", "legacy-contact"),
+            "gesture_profile": copy.deepcopy(shape.get("gesture_retarget")),
+            "motion_refit_profile": copy.deepcopy(shape.get("sensor_motion_refit")),
+        }
 
     @property
     def neutral_imu_xyzw(self) -> np.ndarray:
@@ -64,10 +72,11 @@ class HandSolver:
     def solve(self, imu_xyzw: np.ndarray,
               valid_mask: np.ndarray | None = None) -> SolvedHandFrame:
         """Solve logical, axis-corrected IMUs in reference sensor order."""
-        return self._impl.solve(imu_xyzw, valid_mask)
+        with self._stream_lock:
+            return self._impl.solve(imu_xyzw, valid_mask)
 
     def process(self, frame: RawImuFrame) -> KeypointFrame:
-        """Solve one physical IMU frame into 16 joint rotations and 21 keypoints."""
+        """Solve one physical IMU frame into 21 wrist-relative keypoints in metres."""
 
         with self._stream_lock:
             connection = (getattr(frame, "_stream_id", None),
@@ -87,10 +96,18 @@ class HandSolver:
 
     @property
     def mesh_vertices_m(self) -> np.ndarray | None:
-        """The newest solved Friston mesh in metres, or None before a solve."""
-        return self._impl.mesh_vertices_m
+        """The newest wrist-relative MANO mesh in metres, or None before a solve."""
+        with self._stream_lock:
+            for candidate in (self._impl, getattr(self._impl, "_solver", None)):
+                vertices = getattr(candidate, "last_mesh_vertices_m", None)
+                if vertices is None:
+                    continue
+                value = np.asarray(vertices, dtype=np.float32)
+                if value.shape == (778, 3) and np.isfinite(value).all():
+                    return value.copy()
+        return None
 
 
 def open_pose_processor(side: str, calibration: Path | str) -> HandSolver:
-    """Load a Friston calibration for offline or live IMU pose processing."""
+    """Load a HAND2mm calibration for offline or live IMU pose processing."""
     return HandSolver(side, Path(calibration).expanduser())

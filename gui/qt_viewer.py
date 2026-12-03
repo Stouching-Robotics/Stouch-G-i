@@ -18,6 +18,8 @@ Design notes (composed, to avoid name clashes):
 
 from __future__ import annotations
 
+from time import time_ns
+
 import cv2
 import numpy as np
 
@@ -25,7 +27,7 @@ from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QSlider, QVBoxLayout, QWidget)
+    QScrollArea, QSlider, QSplitter, QVBoxLayout, QWidget)
 
 from common.i18n import L  # noqa: E402
 
@@ -738,6 +740,7 @@ class QtCanvas(QWidget):
         # that cannot fit horizontally live in a scrollable toolbar below.
         self.setMinimumSize(720, 480)
         self._area = _CanvasArea(self, controller, w, h)
+        self.raw_imu_chart = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1134,6 +1137,8 @@ class QtCanvas(QWidget):
         self._retranslate_selector_button()
         self._retranslate_dongle_reboot_button()
         self._retranslate_view_control_button()
+        if self.raw_imu_chart is not None:
+            self.raw_imu_chart.retranslate()
 
     def _on_lang_toggle(self) -> None:
         fn = getattr(self._controller, "_toggle_language", None)
@@ -1345,7 +1350,67 @@ class QtCanvas(QWidget):
 
     def canvas_pixel_size(self) -> tuple[int, int]:
         """Canvas size the renderer should produce for the window's current geometry."""
+        if self.raw_imu_chart is not None and self.raw_imu_chart.isVisible():
+            # A narrow splitter pane is intentional. Preserve its aspect ratio
+            # while giving the 3D HUD its minimum usable render dimensions.
+            width, height = self._area.width(), self._area.height()
+            if width > 0 and height > 0:
+                scale = max(1., MIN_CANVAS_W / width, MIN_CANVAS_H / height)
+                return canvas_pixel_size_for(round(width * scale), round(height * scale),
+                                             self._area.devicePixelRatioF())
         return self._area.canvas_pixel_size()
+
+    def set_raw_imu_visible(self, visible: bool) -> None:
+        if visible and self.raw_imu_chart is None:
+            from gui.raw_imu_chart import RawImuChart
+
+            chart = RawImuChart(self, present_sides=self._controller.present_sides,
+                                poll=self._refresh_raw_imu)
+            splitter = QSplitter(Qt.Horizontal, self)
+            splitter.setChildrenCollapsible(False)
+            self.layout().replaceWidget(self._area, splitter)
+            splitter.addWidget(chart)
+            splitter.addWidget(self._area)
+            splitter.setSizes([self.width() * 3 // 5, self.width() * 2 // 5])
+            splitter.show()
+            self._area.show()
+            self.raw_imu_chart = chart
+            self._raw_imu_cursors = {}
+            self._raw_imu_generations = {}
+            self._raw_imu_last_host_us = {}
+        if self.raw_imu_chart is not None:
+            self.raw_imu_chart.setVisible(visible)
+            if visible:
+                self._refresh_raw_imu()
+
+    def _refresh_raw_imu(self) -> None:
+        chart = self.raw_imu_chart
+        side = chart.selected_side
+        history = getattr(self._controller, "raw_imu_history", {}).get(side)
+        if history is None:
+            chart.set_feed_state("waiting")
+            return
+        cursor = self._raw_imu_cursors.get(side, 0)
+        written, batch = history.read_since(cursor)
+        gap = written - cursor > len(batch)
+        for row in batch:
+            generation = int(row["connection_generation"])
+            if generation != self._raw_imu_generations.get(side):
+                chart.clear(side)
+                self._raw_imu_generations[side] = generation
+            chart.append_frame(side, row["device_timestamp_us"], row["quaternions_xyzw"],
+                               row["present_mask"], gap=gap)
+            gap = False
+        self._raw_imu_cursors[side] = written
+        if len(batch):
+            self._raw_imu_last_host_us[side] = int(batch[-1]["host_timestamp_us"])
+        last_host_us = self._raw_imu_last_host_us.get(side)
+        if last_host_us is None:
+            chart.set_feed_state("waiting")
+        elif time_ns() // 1000 - last_host_us > 1_000_000:
+            chart.set_feed_state("stale")
+        else:
+            chart.set_feed_state("live")
 
     def set_canvas(self, bgr: np.ndarray) -> None:
         """Give the uint8 BGR canvas to Qt for display (zero-copy QImage).

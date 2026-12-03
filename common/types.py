@@ -229,13 +229,9 @@ class SolvedHandFrame:
     side: Side
     joints_m: np.ndarray
     status: HandStatus
-    joint_xyzw: np.ndarray | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "side", _side(self.side))
-        if self.joint_xyzw is not None:
-            object.__setattr__(self, "joint_xyzw", _array(
-                self.joint_xyzw, (16, 4), np.float64, "joint_xyzw"))
         object.__setattr__(self, "joints_m", _array(
             self.joints_m, (21, 3), np.float32, "joints_m"))
 
@@ -253,13 +249,9 @@ class KeypointFrame:
     sensor_age_s: np.ndarray
     rejected_mask: np.ndarray
     status: HandStatus
-    joint_xyzw: np.ndarray | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "side", _side(self.side))
-        if self.joint_xyzw is not None:
-            object.__setattr__(self, "joint_xyzw", _array(
-                self.joint_xyzw, (16, 4), np.float64, "joint_xyzw"))
         object.__setattr__(self, "joints_m", _array(
             self.joints_m, (21, 3), np.float32, "joints_m"))
         object.__setattr__(self, "imu_xyzw", _array(
@@ -473,9 +465,6 @@ class HandFrame:
     # first answer arrives, and permanently on firmware older than v1.2.11 or on
     # a Bluetooth link, where the probe is suppressed (half duplex).
     latency_ms: float | None = None
-    # Full Friston orientations in wrist/thumb/index/middle/ring/little order.
-    # Live solves carry this pose and its matching joints_raw_m together.
-    joint_xyzw: np.ndarray | None = None
 
     @property
     def mag_ready(self) -> tuple[bool, ...] | None:
@@ -483,8 +472,7 @@ class HandFrame:
 
         The logical order matches :attr:`imu_xyzw`: wrist, index, middle,
         little, ring, thumb. The physical 0x05 channels are remapped here.
-        Friston :attr:`joint_xyzw` and :attr:`joints_raw_m` follow skeleton
-        order: wrist, thumb, index, middle, ring, little.  ``True``
+        The 21 points in :attr:`joints_raw_m` use SNAP order. ``True``
         means the channel reported MAG calibration level 3; 0, 1, 2 and a channel
         that has not reported at all are all ``False``.  There is deliberately no
         third state: see :class:`MagStatus` for *which* channels have not been
@@ -519,9 +507,6 @@ class HandFrame:
 
     def __post_init__(self):
         object.__setattr__(self, "side", _side(self.side))
-        if self.joint_xyzw is not None:
-            object.__setattr__(self, "joint_xyzw", _array(
-                self.joint_xyzw, (16, 4), np.float64, "joint_xyzw"))
         object.__setattr__(self, "imu_xyzw", _array(
             self.imu_xyzw, (16, 4), np.float64, "imu_xyzw"))
         object.__setattr__(self, "imu_valid", _array(

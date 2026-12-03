@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adaptive two-STM32 gloves -> Friston-calibrated skeletons -> live 3D.
+"""Adaptive two-STM32 gloves -> HAND2mm-calibrated skeletons -> live 3D.
 
 Data acquisition is the SDK's: each hand gets its own process calling
 ``sdk.open_glove``, so nothing here builds a stream-and-solver pipeline of its
@@ -60,13 +60,18 @@ if getattr(sys, "frozen", False):
 else:
     BUNDLE_ROOT = PROJECT_ROOT = _sdk_root(Path(__file__).resolve().parent)
 DEFAULT_BIMANUAL_DISPLAY_CONFIG = PROJECT_ROOT / "config" / "bimanual_display_config.json"
-DEFAULT_RIGHT_ROOT_ROTVEC_SIGN = (-1.0, -1.0, 1.0)
+DEFAULT_RIGHT_ROOT_ROTVEC_SIGN = (1.0, 1.0, 1.0)
 DEFAULT_CALIBRATION_DIR = PROJECT_ROOT / "calibration"
 if str(BUNDLE_ROOT) not in sys.path:
     sys.path.insert(0, str(BUNDLE_ROOT))
 
-from gui.friston_display import mesh_array, mesh_for_pose, skeleton_for_side
+def mesh_array(vertices):
+    if vertices is None:
+        return None
+    mesh = np.asarray(vertices, dtype=np.float32)
+    return mesh if mesh.shape == (778, 3) and np.isfinite(mesh).all() else None
 from gui import APP_VERSION  # noqa: E402
+from gui.raw_imu_history import RawImuHistory  # noqa: E402
 from gui.calibration_bindings import (  # noqa: E402
     DEFAULT_CALIBRATION_BINDINGS,
     load_calibration_bindings,
@@ -100,7 +105,7 @@ from sdk.device import (  # noqa: E402
     DeviceManager, GloveHandMismatchError, detect_unbound_glove_links,
     link_kind_of, list_matching_ports, reboot_bluetooth_dongle, set_glove_serial,
 )
-from sdk.calibration import find_latest_friston_calibration  # noqa: E402
+from sdk.calibration import find_latest_hand2mm_calibration  # noqa: E402
 from sdk import (  # noqa: E402
     DeviceNotFoundError, StreamTimeoutError,
     display_firmware_version, firmware_real_version, get_version, open_glove,
@@ -146,12 +151,12 @@ def resolve_calibration_paths(
         left_calib: Path | None,
         right_calib: Path | None,
         sides: tuple[str, ...] = ("left", "right")) -> dict[str, Path]:
-    """Use explicit files or find the newest Friston profile for each active hand."""
+    """Use explicit files or find the newest HAND2mm profile for each active hand."""
     folder = calibration_dir if calibration_dir is not None else DEFAULT_CALIBRATION_DIR
     explicit = {"left": left_calib, "right": right_calib}
     return {
         side: (Path(explicit[side]).expanduser() if explicit[side] is not None
-               else find_latest_friston_calibration(folder, side))
+               else find_latest_hand2mm_calibration(folder, side))
         for side in sides
     }
 
@@ -194,7 +199,6 @@ def load_bimanual_display_config(
         raise RuntimeError(
             f"Left root rotation signs must be -1/+1: {root_sign.tolist()}")
     result["left_root_rotvec_sign"] = root_sign
-    # Existing display configs may predate the Friston right wrist correction.
     right_root_sign = np.asarray(
         payload.get("right_root_rotvec_sign", DEFAULT_RIGHT_ROOT_ROTVEC_SIGN),
         dtype=float).reshape(3)
@@ -202,11 +206,6 @@ def load_bimanual_display_config(
             or not np.all(np.isin(right_root_sign, [-1.0, 1.0]))):
         raise RuntimeError(
             f"Right root rotation signs must be -1/+1: {right_root_sign.tolist()}")
-    # The v1 live writer persisted its old identity default on first use and relearn.
-    if (payload.get("schema_version") == 1 and
-            payload.get("source_session") in ("runtime-auto-create", "runtime-explicit-relearn")
-            and np.all(right_root_sign == 1.0)):
-        right_root_sign = np.array(DEFAULT_RIGHT_ROOT_ROTVEC_SIGN)
     result["right_root_rotvec_sign"] = right_root_sign
     return result
 
@@ -375,7 +374,7 @@ class HandRuntime:
     side: str
     smoother: JointPositionSmoother
     latest_joints: np.ndarray | None = None
-    latest_joint_xyzw: np.ndarray | None = None
+    latest_mesh_vertices: np.ndarray | None = None
     latest_smoothed: np.ndarray | None = None
     latest_uv: np.ndarray | None = None
     latest_force: np.ndarray | None = None
@@ -413,7 +412,7 @@ class _AbsentHandRuntime:
         self.side = side
 
     latest_joints = None
-    latest_joint_xyzw = None
+    latest_mesh_vertices = None
     latest_smoothed = None
     latest_force = None
     latest_adc = None
@@ -455,7 +454,7 @@ class PublishedHandState:
     def __init__(self, side: str):
         self.side = side
         self.latest_joints = None
-        self.latest_joint_xyzw = None
+        self.latest_mesh_vertices = None
         self.latest_smoothed = None
         self.latest_force = None
         self.latest_adc = None
@@ -690,7 +689,7 @@ class BimanualViewer(Live3DViewer):
         # mutually exclusive modes; it is off by default so startup shows the
         # mesh without pressure points.
         self.pressure_display_mode = "none"
-        # Neutral pressure-cell anchors are built once after the Friston faces are
+        # Neutral pressure-cell anchors are built once after the MANO faces are
         # loaded.  They are evaluated on the current 778-vertex mesh at draw
         # time, so no pressure work is added to the solver or IPC paths.
         self._pressure_mappers: dict[str, PressureHandMapper] = {}
@@ -737,7 +736,7 @@ class BimanualViewer(Live3DViewer):
         grid_normal /= max(float(np.linalg.norm(grid_normal)), 1e-9)
         self._bimanual_grid_basis = np.stack([
             self._anchor_axis, grid_forward, grid_normal], axis=1)
-        super().__init__(*args, hand_side="right", mesh_sides=tuple(self.present_sides),
+        super().__init__(*args, hand_side="right",
                          display_rotations=fixed_rotations,
                          show_title_in_canvas=False,
                          show_baseline=True,
@@ -758,12 +757,13 @@ class BimanualViewer(Live3DViewer):
         # arrive as a user click the user never made.
         self._qcanvas.set_baseline_toggle(bool(self.use_baseline))
         self._update_baseline_status()
-        for side in self.present_sides:
-            try:
-                self._pressure_mappers[side] = PressureHandMapper(side)
-            except (OSError, RuntimeError, ValueError) as exc:
-                print(f"[Pressure view warning] Cannot prepare {side} hand map: {exc}",
-                      file=sys.stderr)
+        if self._mesh_faces is not None:
+            for side in self.present_sides:
+                try:
+                    self._pressure_mappers[side] = PressureHandMapper(
+                        side, self._mesh_faces, BUNDLE_ROOT / "assets/hand")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f"[Pressure view warning] Cannot prepare {side} hand map: {exc}", file=sys.stderr)
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QSlider
         self._tactile_threshold_row=QWidget(self._qcanvas)
@@ -1475,20 +1475,22 @@ class BimanualViewer(Live3DViewer):
     def _tactile_panel_mode_options(self):
         return [("off", L("关闭", "Off")),
                 ("linear_matrix", L("力矩阵 (N)", "Force matrix (N)")),
-                ("matrix", L("压力矩阵 (ADC)", "Pressure matrix (ADC)"))]
+                ("matrix", L("压力矩阵 (ADC)", "Pressure matrix (ADC)")),
+                ("raw_imu", L("原始 IMU 曲线", "Raw IMU curves"))]
 
     def _on_tactile_panel_mode(self, mode: str) -> None:
         mode = str(mode)
         self.tactile_panel_mode = (
             mode
-            if mode in {"off", "matrix", "linear_matrix"}
+            if mode in {"off", "matrix", "linear_matrix", "raw_imu"}
             else "off"
         )
         # The pressure-baseline toggle acts on the tactile panel's own maps, so
         # it rides with the panel: with the panel off there is nothing on screen
         # to correct.  Only visibility changes; ``use_baseline`` is left alone.
+        self._qcanvas.set_raw_imu_visible(self.tactile_panel_mode == "raw_imu")
         self._qcanvas.set_baseline_controls_visible(
-            self.tactile_panel_mode != "off")
+            self.tactile_panel_mode in {"matrix", "linear_matrix"})
         if self._force_output_requested():
             missing = tuple(side for side in self.present_sides
                             if self._force_baseline_missing(side))
@@ -1502,7 +1504,8 @@ class BimanualViewer(Live3DViewer):
                         self._baseline_done[side] = False
                         self._queue_force_baseline(side, None)
         if hasattr(self,"_tactile_threshold_row"):
-            self._tactile_threshold_row.setVisible(self.tactile_panel_mode != "off")
+            self._tactile_threshold_row.setVisible(
+                self.tactile_panel_mode in {"matrix", "linear_matrix"})
         # Any resize in flight was aimed at a card that is no longer there.
         self._tactile_resize = None
         self._redraw_requested = True
@@ -1881,7 +1884,7 @@ def _snapshot(runtimes, present_sides, state_lock):
             runtime = runtimes[side]
             snap[side] = {
                 "joints": runtime.latest_joints,
-                "joint_xyzw": getattr(runtime, "latest_joint_xyzw", None),
+                "mesh_vertices": getattr(runtime, "latest_mesh_vertices", None),
                 "smoothed": runtime.latest_smoothed,
                 "force": getattr(runtime, "latest_force", None),
                 "adc": getattr(runtime, "latest_adc", None),
@@ -1928,7 +1931,7 @@ def _snap_smoothed_or_nan(snap, side) -> np.ndarray:
 
 
 def _snap_mesh_or_none(snap, side) -> np.ndarray | None:
-    return mesh_for_pose(side, snap[side].get("joint_xyzw"))
+    return mesh_array(snap[side].get("mesh_vertices"))
 
 
 def _snap_force_or_none(snap, side) -> np.ndarray | None:
@@ -2024,14 +2027,18 @@ def _open_sdk_link(side, calib_paths, links, serials, registry_path):
     )
 
 
-def _start_sdk_link(side, calib_paths, links, serials, registry_path, stop_event):
+def _start_sdk_link(side, calib_paths, links, serials, registry_path, stop_event,
+                    raw_imu_history=None):
     """Allow the same device to re-enumerate without falling back to another."""
     deadline = time.monotonic() + _DEVICE_OPEN_RETRY_S
     while not stop_event.is_set():
         glove = None
         try:
             glove = _open_sdk_link(side, calib_paths, links, serials, registry_path)
-            glove.start()
+            if raw_imu_history is None:
+                glove.start()
+            else:
+                glove._start_with_raw_imu_sink(raw_imu_history.append)
         except Exception as exc:
             if glove is not None:
                 glove.close()
@@ -2100,7 +2107,8 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                         solve_rate, state_queue, stop_event,
                         contact_control=None, root_limits_control=None,
                         root_limits_blending_control=None, fist_correction_control=None,
-                        force_command_queue=None, force_result_queue=None):
+                        force_command_queue=None, force_result_queue=None,
+                        raw_imu_history=None):
     """One process for one hand's SDK pipeline, publishing to the parent.
 
     The parent is the consumer: it drains ``state_queue`` keep-newest and
@@ -2114,7 +2122,8 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
     ``{"type": "fatal", "side": ...}`` message before the process exits.
     """
     try:
-        glove = _start_sdk_link(side, calib_paths, links, serials, registry_path, stop_event)
+        glove = _start_sdk_link(side, calib_paths, links, serials, registry_path,
+                                stop_event, raw_imu_history)
     except BaseException as exc:
         _report_worker_failure(state_queue, side, exc)
         return
@@ -2262,9 +2271,7 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                 if not publish:
                     continue
                 sample_s = timestamp_us / 1_000_000.0
-                if frame.joint_xyzw is None:
-                    continue
-                joints = skeleton_for_side(side).keypoints_m(frame.joint_xyzw).astype(np.float32)
+                joints = np.asarray(frame.joints_raw_m, dtype=np.float32)
                 # The local smoother, on the raw joints and at its own
                 # parameters: the SDK's own smoothing is not what this view
                 # draws, and swapping it would change how the hand moves.
@@ -2287,7 +2294,7 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                     "type": "solve",
                     "side": hand_side,
                     "joints": joints,
-                    "joint_xyzw": frame.joint_xyzw,
+                    "mesh_vertices": glove.mesh_vertices_m,
                     "smoothed": smoothed,
                     "safety": bool(status.safety_intervened),
                     "contact": status.active_contact,
@@ -2389,7 +2396,7 @@ def _drain_hand_queue(state_queue, runtimes) -> dict | None:
             state.force_version = message["force_version"]
             continue
         state.latest_joints = message["joints"]
-        state.latest_joint_xyzw = message.get("joint_xyzw")
+        state.latest_mesh_vertices = message.get("mesh_vertices")
         state.latest_smoothed = message["smoothed"]
         state.safety = message["safety"]
         state.contact = message["contact"]
@@ -2669,8 +2676,10 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
     # so a previously-bound glove reuses its file on the next launch without a
     # prompt.  Then prompt only for sides that still lack a calibration (or
     # every connected side when --select-calibration forces a re-pick).
-    bindings = load_calibration_bindings(args.calibration_bindings)
-    for side in present_sides:
+    force_selector = args.select_calibration and not (args.no_select_calibration or args.no_display)
+    remembered_sides = () if force_selector else present_sides
+    bindings = load_calibration_bindings(args.calibration_bindings) if remembered_sides else {}
+    for side in remembered_sides:
         attr = "left_calib" if side == "left" else "right_calib"
         if getattr(args, attr) is not None:
             continue
@@ -2719,7 +2728,8 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                     },
                     refresh_status=recheck_connection,
                     calibrate_button=True,
-                    connection_notice=connection_notice)
+                    connection_notice=connection_notice,
+                    allow_pressure_only=True)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[Calibration selection error] {exc}", file=sys.stderr)
                 return 2
@@ -2732,6 +2742,9 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
             if selected is None:
                 print("Calibration selection cancelled.")
                 return 130
+            if selected == "pressure":
+                from gui.pressure_viewer import run_pressure_viewer
+                return run_pressure_viewer(args.registry, serials=serials, links=links)
             # Apply picks for both hands: the refresh button may discover a
             # hand that was absent at startup, whose pick must not be dropped.
             for side in ("left", "right"):
@@ -2763,6 +2776,12 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                 f"[WARN] Missing bimanual display config {args.display_config}; "
                 "it will be created from the first frame.",
                 file=sys.stderr)
+    # Validate and open each hand with the same matched wearing profile.
+    from sdk.calibration import prepare_viewer_calibration
+    for side, path in calib_paths.items():
+        if path.is_file():
+            calib_paths[side] = prepare_viewer_calibration(path, side)
+
     left_root_rotvec_sign = np.asarray(
         saved_display["left_root_rotvec_sign"]
         if saved_display is not None else [-1.0, -1.0, 1.0],
@@ -2791,7 +2810,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
             processor = open_pose_processor(side, calib_paths[side])
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             raise RuntimeError(f"{side} calibration is not usable: {exc}") from exc
-        pose_postprocess[side] = processor.backend.get('pose_postprocess', 'friston-mounted')
+        pose_postprocess[side] = processor.backend.get('pose_postprocess', 'legacy-contact')
         runtimes[side] = PublishedHandState(side)
 
     for side in present_sides:
@@ -2847,6 +2866,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
     # connected has no runtime to feed and is never opened.
     readers: dict[str, multiprocessing.Process] = {}
     state_queues: dict[str, multiprocessing.Queue] = {}
+    raw_imu_history = {side: RawImuHistory() for side in present_sides} if not args.no_display else {}
     force_command_queues: dict[str, multiprocessing.Queue] = {}
     force_result_queues: dict[str, multiprocessing.Queue] = {}
     # The force matrix the panel is currently showing, per hand, so a repeat of
@@ -2889,6 +2909,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                       contact_control, root_limits_control,
                       root_limits_blending_control, fist_correction_control,
                       force_command_queue, force_result_queue),
+                kwargs={"raw_imu_history": raw_imu_history.get(side)},
                 name=f"sdk-{side}",
                 daemon=True,
             )
@@ -3065,6 +3086,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                         stop_event=stop_event,
                         reference_slots=initial, max_frame_age_s=args.max_frame_age,
                         redraw_interval_s=1.0 / max(float(args.fps), 1.0))
+                    viewer.raw_imu_history = raw_imu_history
                     viewer._param_command_queues = force_command_queues
                     viewer._param_result_queues = force_result_queues
                     viewer._run_pressure_fit("read_raw", background=True)

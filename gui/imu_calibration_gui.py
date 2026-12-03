@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qt (PySide6) GUI for Friston left/right 16-IMU calibration, zh/en switchable.
+"""Qt (PySide6) GUI for HAND2mm left/right 16-IMU calibration, zh/en switchable.
 
 Replaces the former Dear PyGui window.  PySide6 classes are imported at module
 level (they are inert until a QApplication exists), but no QApplication is
@@ -16,14 +16,16 @@ live viewer still reads it unchanged.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+import multiprocessing
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import os
 from pathlib import Path
-import sys
 from tempfile import NamedTemporaryFile
+import sys
 import threading
 import time
 
@@ -87,8 +89,14 @@ from sdk.calibration import (  # noqa: E402
     get_average_rotation,
 )
 from gui import APP_VERSION  # noqa: E402
-from gui.calibration_pose_preview import CalibrationPosePreview  # noqa: E402
-from gui.calibration_orientation_guide import build_orientation_state  # noqa: E402
+from gui.calibration_pose_preview import (  # noqa: E402
+    CalibrationPosePreview,
+    PREVIEW_HEIGHT,
+    PREVIEW_WIDTH,
+)
+from gui.calibration_orientation_guide import (  # noqa: E402
+    CalibrationOrientationGuide, build_orientation_state,
+)
 from sdk import get_version  # noqa: E402
 
 
@@ -272,7 +280,7 @@ _ROOT_POSE_READOUT = (
     (MoCapCalibrateRootType.YAW, "yaw", "Yaw"),
 )
 
-# Root-solver bands mirrored in the readout colors. The solver skips a
+# Solver bands, mirrored in the readout colors.  Raw2MANOCalibrator skips a
 # root pose rotated less than 20 deg or more than 160 deg from the Level
 # capture, warns beyond the shared limit from the 90 deg target, and requires at least
 # three valid poses at CALC time.
@@ -289,7 +297,7 @@ _ROOT_ANGLE_GOOD_BAND_DEG = ROOT_POSE_ANGLE_TOLERANCE_DEG
 _LIVE_ROOT_ANGLE_WINDOW_FRAMES = 30
 
 # These are deliberately the same labelled axes used by
-# the wrist solver. A 90-degree magnitude alone is insufficient: the
+# Raw2MANOCalibrator.  A 90-degree magnitude alone is insufficient: the
 # rotation must also be about the axis required by this step.
 _ROOT_AXIS_TARGETS = {
     "z_rot_pose_1": (np.array([0.0, 0.0, 1.0]), -np.pi / 2),
@@ -582,8 +590,8 @@ def format_root_angle(snapshot: dict) -> tuple[str, tuple[int, int, int], str]:
             verdict = direction["message"]
         elif np.linalg.norm(correction) > _ROOT_ANGLE_GOOD_BAND_DEG + 1e-9:
             color = _ANGLE_COLORS["off"]
-            verdict = L("三维朝向仍偏差 {value:.1f}°；请对照预览图调整手腕朝向",
-                        "3D orientation is still {value:.1f} deg off; check your wrist orientation against the preview").format(
+            verdict = L("三维朝向仍偏差 {value:.1f}°；请按 XYZ 箭头调整",
+                        "3D orientation is still {value:.1f} deg off; follow the XYZ arrows").format(
                             value=float(np.linalg.norm(correction)))
     if restart_note:
         color = _ANGLE_COLORS["skip"]
@@ -598,11 +606,16 @@ def format_root_angle(snapshot: dict) -> tuple[str, tuple[int, int, int], str]:
         color, history)
 
 
-def validate_friston_runtime() -> None:
-    from gui.friston_display import skeleton_for_side
-
-    for side in ("left", "right"):
-        skeleton_for_side(side)
+def validate_hand2mm_runtime(path: Path | None = None) -> dict:
+    # The HAND2mm local runtime is hardcoded to hand_pinky_plus_2mm
+    # (see algorithm/protected/pc/runtime_backend.py); external JSON is no longer read.
+    return {
+        "schema": "stm32-imu-usb-local-runtime-override",
+        "schema_version": 1,
+        "local_only": True,
+        "backend": "hand_pinky_plus_2mm",
+        "pinky_extra_length_mm": 2.0,
+    }
 
 
 def glove_link_label(port) -> str:
@@ -842,7 +855,7 @@ def calibration_output_with_name(current_output: Path, filename: str) -> Path:
 
 
 class CalibrationController:
-    """Own the Friston wearing calibration engine while the Qt window stays responsive.
+    """Own the existing HAND calibration engine while the Qt window stays responsive.
 
     User-facing strings are stored as ``(zh, en)`` pairs and resolved via
     ``L(*pair)`` in ``snapshot()`` so an in-flight status follows a language
@@ -1241,7 +1254,7 @@ class CalibrationController:
                     "All 16 IMUs are ready. Start a new calibration session.")
                 self._health_time = time.monotonic()
                 self._health_count = backend.hand.buffer.get_counter()
-        return self._start_worker(work, "friston-calibration-connect")
+        return self._start_worker(work, "hand2mm-calibration-connect")
 
     def start_new_session(self, *, enable_auto: bool = True) -> bool:
         def work():
@@ -1272,13 +1285,14 @@ class CalibrationController:
                 self._status = (
                     "新标定会话已开始。请采集水平姿势。",
                     "New calibration session started. Capture the level pose.")
-        return self._start_worker(work, "friston-calibration-reset")
+        return self._start_worker(work, "hand2mm-calibration-reset")
 
     def _execute_step(self, step_index: int, *, capture_only: bool = False, solve_only: bool = False) -> None:
         """Execute one step synchronously.
 
-        The dual coordinator runs the two independent Friston fits on workers
-        while keeping capture ownership with each hand.
+        Single-hand mode wraps this method in its normal worker.  The dual
+        coordinator keeps per-hand state in this process while contact fitting
+        can run in dedicated processes from detached capture snapshots.
         """
         step_index = int(step_index)
         step = self._steps[step_index]
@@ -1309,7 +1323,7 @@ class CalibrationController:
         with self._lock:
             self._activity = "compute" if computing else "capture"
             self._status = _operation_status(self._activity)
-        before_revision = backend.hand.calibration_result_revision
+        before_revision = backend.hand.mano_state.calibration_result_revision
         callback = getattr(backend.hand, {"root": "update_root_calibrator",
                     "installation": "update_installation_calibrator",
                     "fist": "update_fist_calibrator"}.get(step.flow, "update_shape_calibrator"))
@@ -1317,7 +1331,7 @@ class CalibrationController:
         with self._compute_lock if computing else nullcontext():
             with _CALIBRATION_COMPUTE_LOCK if serial_compute else nullcontext():
                 callback(trigger)
-        state = backend.hand
+        state = backend.hand.mano_state
         if state.calibration_result_revision <= before_revision:
             raise RuntimeError(L("标定命令未完成。",
                                  "The calibration command did not complete."))
@@ -1398,7 +1412,7 @@ class CalibrationController:
             return False
         return self._start_worker(
             lambda: self._execute_step(step_index),
-            f"friston-calibration-step-{step_index}",
+            f"hand2mm-calibration-step-{step_index}",
             pause_auto_on_error=self._is_compute_step(self._steps[step_index]),
             activity="compute" if self._is_compute_step(self._steps[step_index]) else "capture")
 
@@ -1414,7 +1428,7 @@ class CalibrationController:
         if not self._can_skip_current_step(allow_busy=allow_busy):
             raise RuntimeError("Return-open verification cannot be skipped at this step")
         index = self.current_step
-        state = self.backend.hand
+        state = self.backend.hand.mano_state
         before = state.calibration_result_revision
         self.backend.hand.skip_return_open_validation()
         if state.calibration_result_revision <= before or not state.last_calibration_ok:
@@ -1433,7 +1447,7 @@ class CalibrationController:
             return False
         return self._start_worker(
             lambda: self._skip_current_step(allow_busy=True),
-            "friston-calibration-skip")
+            "hand2mm-calibration-skip")
 
     def go_to_step(self, index: int) -> None:
         with self._lock:
@@ -1465,7 +1479,7 @@ class CalibrationController:
         if self.backend is None:
             return ()
         from common.calibration_workflow import step_id
-        reported = list(getattr(self.backend.hand, 'last_calibration_retry_steps', ()) or ())
+        reported = list(getattr(self.backend.hand.mano_state, 'last_calibration_retry_steps', ()) or ())
         active = {step_id(step.flow, step.trigger) for step in self._steps}
         if (getattr(self.args, 'calibration_workflow', 'simplified') == 'simplified'
                 and any(value in reported for value in ('installation_open', 'installation_compute'))):
@@ -1479,7 +1493,7 @@ class CalibrationController:
         reported = self._reported_repair_ids()
         if not reported:
             return
-        state = self.backend.hand
+        state = self.backend.hand.mano_state
         revision = getattr(state, 'calibration_result_revision', None)
         if revision == getattr(self, '_failure_revision', None) and self._failure_tracking:
             return
@@ -1505,7 +1519,7 @@ class CalibrationController:
             self._activity = "compute"
             self._status = _operation_status("compute")
         hand = self.backend.hand
-        state = hand
+        state = hand.mano_state
         before = state.calibration_result_revision
         for value in ("contact_compute", "verify_open"):
             try:
@@ -1542,7 +1556,7 @@ class CalibrationController:
     def repair_failed_steps(self) -> bool:
         if self.busy or not self.connected or not self.session_started:
             return False
-        state = self.backend.hand
+        state = self.backend.hand.mano_state
         self._refresh_reported_failures()
         reported = list(self._reported_repair_ids())
         ids = [step_id for step_id in reported if step_id in self._failed_steps]
@@ -1579,7 +1593,7 @@ class CalibrationController:
                 self.saved_path = path
                 self._status = (
                     f"标定保存成功：{path}", f"Calibration saved successfully: {path}")
-        return self._start_worker(work, "friston-calibration-save")
+        return self._start_worker(work, "hand2mm-calibration-save")
 
     def refresh_health(self) -> None:
         if getattr(self, '_activity', None) == 'compute' or self._is_compute_step(self.step):
@@ -1796,12 +1810,12 @@ class CalibrationController:
                     f"{self.rms_threshold:.1f} deg)...")
             else:
                 self._auto_status = (
-                    "自动采集：请对照预览图调整手腕朝向…",
-                    "Auto-capture: match the wrist orientation in the preview...")
+                    "自动采集：请按虚实模型和 XYZ 箭头调整朝向…",
+                    "Auto-capture: match the ghost hand using the XYZ arrows...")
 
     def _guidance_generation(self):
         with self._lock:
-            state = getattr(self.backend, "hand", None)
+            state = getattr(getattr(self.backend, "hand", None), "mano_state", None)
             return (id(self.backend), self.side, self.current_step,
                     self.session_started, frozenset(self.completed_steps),
                     getattr(state, "calibration_result_revision", 0))
@@ -1855,7 +1869,7 @@ class CalibrationController:
         step = self.step
         if step.flow != "root" or self._is_compute_step(step):
             return None
-        state = backend.hand
+        state = backend.hand.mano_state
         base_ready = bool(state.calib_root_pose_ready.get("horizontal"))
         base = state.calib_root_horizontal_pose if base_ready else None
 
@@ -2326,7 +2340,7 @@ class BimanualCalibrationController:
                 if self._single_step:
                     self._single_step = False
                     self.auto_capture = False
-            return self._start_worker(capture_and_solve, f"friston-bimanual-fist-{step_index}",
+            return self._start_worker(capture_and_solve, f"hand2mm-bimanual-fist-{step_index}",
                                       activity="capture")
 
         if left._is_compute_step(step):
@@ -2334,18 +2348,22 @@ class BimanualCalibrationController:
             compute_identifier = step_id(step.flow, step.trigger)
             if compute_identifier == "contact_compute":
                 def compute_in_parallel():
+                    from algorithm.contact_compute import init_contact_worker
                     errors = {}
                     error_lock = threading.Lock()
                     self._contact_pending_sides = set(pending)
                     for hand in pending.values():
                         hand.completed_steps.discard(step_index)
 
-                    def compute(side, hand):
+                    def compute(side, hand, pool):
                         side_zh = "左手" if side == "left" else "右手"
                         side_en = "left hand" if side == "left" else "right hand"
                         with hand._lock:
                             hand._error = ("", "")
+                        backend_hand = hand.backend.hand
+                        previous_executor = getattr(backend_hand, "_contact_compute_executor", None)
                         try:
+                            backend_hand._contact_compute_executor = pool
                             hand._execute_step(step_index)
                             with self._lock:
                                 self._contact_pending_sides.discard(side)
@@ -2359,6 +2377,8 @@ class BimanualCalibrationController:
                                     "{side} computation failed: {detail}").format(
                                         side=side_zh if not is_en() else side_en,
                                         detail=detail)
+                        finally:
+                            backend_hand._contact_compute_executor = previous_executor
 
                     started = []
                     with self._lock:
@@ -2366,16 +2386,24 @@ class BimanualCalibrationController:
                             "正在并行计算双手精细标定，请稍候…",
                             "Computing both hands' fine calibration in parallel; "
                             "please wait...")
-                    try:
-                        for side, hand in pending.items():
-                            thread = threading.Thread(
-                                target=compute, args=(side, hand),
-                                name=f"friston-contact-compute-{side}", daemon=True)
-                            thread.start()
-                            started.append(thread)
-                    finally:
-                        for thread in started:
-                            thread.join()
+                    # Workers receive only captured numeric data. Device ownership,
+                    # state publication and Qt remain in this process. Spawn also
+                    # avoids inheriting Qt/native-library locks on Linux.
+                    # A one-hand retry already runs on a background thread.
+                    workers = (ProcessPoolExecutor(
+                        max_workers=2, mp_context=multiprocessing.get_context("spawn"),
+                        initializer=init_contact_worker) if len(pending) == 2 else nullcontext(None))
+                    with workers as pool:
+                        try:
+                            for side, hand in pending.items():
+                                thread = threading.Thread(
+                                    target=lambda side=side, hand=hand: compute(side, hand, pool),
+                                    name=f"hand2mm-contact-compute-{side}", daemon=True)
+                                thread.start()
+                                started.append(thread)
+                        finally:
+                            for thread in started:
+                                thread.join()
                     if errors:
                         raise RuntimeError("\n".join(
                             errors[side] for side in pending if side in errors))
@@ -2391,10 +2419,14 @@ class BimanualCalibrationController:
 
                 return self._start_worker(
                     compute_in_parallel,
-                    f"friston-bimanual-compute-step-{step_index}",
+                    f"hand2mm-bimanual-compute-step-{step_index}",
                     pause_auto_on_error=True, activity="compute")
 
             def compute_sequentially():
+                # Only contact_compute has been validated for concurrent
+                # execution in two Python threads. Keep every other compute
+                # step serialized here as a conservative boundary until its
+                # concurrency behavior has been separately validated.
                 errors = []
                 for side, hand in pending.items():
                     side_zh = "左手" if side == "left" else "右手"
@@ -2428,7 +2460,7 @@ class BimanualCalibrationController:
 
             return self._start_worker(
                 compute_sequentially,
-                f"friston-bimanual-compute-step-{step_index}",
+                f"hand2mm-bimanual-compute-step-{step_index}",
                 pause_auto_on_error=True, activity="compute")
 
         # Capture steps must sample the two live streams at the same time, so
@@ -2483,7 +2515,7 @@ class BimanualCalibrationController:
             for hand in pending:
                 hand._error = ("", "")
                 hand._skip_current_step()
-        return self._start_worker(work, "friston-bimanual-skip")
+        return self._start_worker(work, "hand2mm-bimanual-skip")
 
     def go_to_step(self, index: int) -> None:
         if self._busy or any(hand.busy for hand in self.hands.values()):
@@ -2504,7 +2536,7 @@ class BimanualCalibrationController:
             return False
         self._repair_sides = [side for side, hand in self.hands.items()
             if hand.backend is not None and (hand._failed_steps or
-                getattr(hand.backend.hand, "last_calibration_retry_steps", ()))]
+                getattr(hand.backend.hand.mano_state, "last_calibration_retry_steps", ()))]
         if not self._repair_sides:
             self.report_error("No failed gestures are available for repair")
             return False
@@ -2787,7 +2819,7 @@ class BimanualCalibrationController:
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Qt GUI (zh/en) for Friston STM32 16-IMU wearing calibration.")
+        description="Qt GUI (zh/en) for HAND2mm STM32 16-IMU calibration.")
     parser.add_argument("--side", choices=("left", "right"), default="right")
     parser.add_argument("--calibration-workflow", choices=("full", "simplified"), default="simplified")
     parser.add_argument("--include-return-open", action="store_true")
@@ -2811,8 +2843,8 @@ def _parse_args(argv=None):
     if args.startup_timeout <= 0:
         parser.error("--startup-timeout must be positive")
     try:
-        validate_friston_runtime()
-    except (OSError, RuntimeError, ValueError) as exc:
+        validate_hand2mm_runtime()
+    except RuntimeError as exc:
         parser.error(str(exc))
     return args
 
@@ -3082,11 +3114,21 @@ class CalibrationWindow(QWidget):
         self._guided_heading = self._heading("")
         right_layout.addWidget(self._guided_heading)
 
+        self._orientation_row = QHBoxLayout()
+        self._orientation_guides = {
+            side: CalibrationOrientationGuide(self._preview)
+            for side in ("left", "right")
+        }
+        for guide in self._orientation_guides.values():
+            guide.setMinimumHeight(290)
+            guide.hide()
+            self._orientation_row.addWidget(guide)
+        right_layout.addLayout(self._orientation_row)
+
         self._preview_caption = self._muted("")
         right_layout.addWidget(self._preview_caption)
         self._preview_label = QLabel()
         self._preview_label.setMinimumSize(0, 180)
-        self._preview_label.setMaximumHeight(300)
         self._preview_label.setAlignment(Qt.AlignCenter)
         right_layout.addWidget(self._preview_label)
         self._compute_hint = QLabel()
@@ -4152,6 +4194,18 @@ class CalibrationWindow(QWidget):
         dual = state.get("mode") == "dual"
         computing = (self._controller._is_compute_step(steps[preview_index])
                      or state.get("activity") == "compute")
+        # The optional MANO orientation guide augments the same preview timing.
+        guides = getattr(self, "_orientation_guides", {})
+        if guides:
+            root_guide = (steps[preview_index].flow == "root"
+                          and not self._controller._is_compute_step(steps[preview_index]))
+            self._preview_label.setMinimumHeight(100 if root_guide else 180)
+            self._preview_label.setMaximumHeight(120 if root_guide else 300)
+            for side, guide in guides.items():
+                hand = active.hands[side] if dual else active
+                orientation = (hand.root_orientation_snapshot(preview_index)
+                               if not computing and (dual or side == state["side"]) else None)
+                guide.set_state(side, orientation)
         if computing:
             if self._shown_preview_key != ("compute",):
                 self._preview_bgr = None
@@ -4300,7 +4354,7 @@ def run_gui(args) -> int:
 
 def main(argv=None) -> int:
     print(f"Host software v{APP_VERSION}, SDK v{get_version()}: "
-          f"Friston 16-IMU calibration")
+          f"HAND2mm 16-IMU calibration")
     return run_gui(_parse_args(argv))
 
 

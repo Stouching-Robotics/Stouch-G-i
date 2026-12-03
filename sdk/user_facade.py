@@ -1,4 +1,4 @@
-"""Restricted Friston pose and tactile interface for the user SDK."""
+"""Restricted HAND2mm keypoint and tactile interface for the user SDK."""
 
 from __future__ import annotations
 
@@ -34,8 +34,6 @@ if TYPE_CHECKING:
 #: both point at one list.
 DENIED_FIELDS = (
     "P",
-    "joints_raw_m",
-    "joints_smoothed_m",
     "imu_xyzw",
     "imu_valid",
     "sensor_age_s",
@@ -69,17 +67,18 @@ def force_newtons(adc_matrix, side: str) -> np.ndarray | None:
 
 @dataclass(frozen=True)
 class UserHandFrame:
-    """One hand sample. joint_xyzw contains the wrist and 15 local rotations.
+    """One hand sample with 21 wrist-relative keypoints in metres.
 
-    Row zero is the wrist orientation in calibrated SDK space. Finger rows
-    include the rest basis. Pass the array directly to the matching skeleton.
+    The keypoints follow SNAP order: wrist, then thumb, index, middle, ring and
+    little fingers. The smoothed copy uses the configured low-pass filter.
     force_fresh marks a new ADC scan, including when force_n is unavailable.
     """
 
     side: Side
     sequence: int
     timestamp_us: int
-    joint_xyzw: np.ndarray
+    joints_raw_m: np.ndarray
+    joints_smoothed_m: np.ndarray
     tactile_adc: np.ndarray | None
     force_n: np.ndarray | None
     status: HandStatus
@@ -98,11 +97,10 @@ class UserHandFrame:
 
     def __post_init__(self):
         object.__setattr__(self, "side", _side(self.side))
-        pose = np.asarray(self.joint_xyzw, dtype=np.float32)
-        if pose.shape != (16, 4) or not np.allclose(
-                np.linalg.norm(pose, axis=1), 1.0, atol=1e-5, rtol=0.0):
-            raise ValueError("joint_xyzw must contain 16 unit xyzw quaternions")
-        object.__setattr__(self, "joint_xyzw", pose.copy())
+        object.__setattr__(self, "joints_raw_m", _array(
+            self.joints_raw_m, (21, 3), np.float32, "joints_raw_m"))
+        object.__setattr__(self, "joints_smoothed_m", _array(
+            self.joints_smoothed_m, (21, 3), np.float32, "joints_smoothed_m"))
         if self.tactile_adc is not None:
             object.__setattr__(self, "tactile_adc", _array(
                 self.tactile_adc, (16, 16), np.float32, "tactile_adc"))
@@ -124,19 +122,21 @@ class UserBimanualFrame:
 
 def restrict(frame: HandFrame, *, repeated: bool = False) -> UserHandFrame:
     """Copy one solved pose and the tactile scan attached to that frame."""
+    source = getattr(frame, "force_source", "unavailable")
     force = (getattr(frame, "force_n", None)
-             if getattr(frame, "force_source", "unavailable") == "device"
+             if source in ("device", "reference")
              and getattr(frame, "force_status", "unread") == "ready" else None)
     result = UserHandFrame(
         side=frame.side,
         sequence=frame.sequence,
         timestamp_us=frame.timestamp_us,
-        joint_xyzw=frame.joint_xyzw,
+        joints_raw_m=frame.joints_raw_m,
+        joints_smoothed_m=frame.joints_smoothed_m,
         tactile_adc=frame.tactile_raw,
         force_n=force,
         status=frame.status,
         force_fresh=bool(frame.tactile_fresh and not repeated),
-        force_source=getattr(frame, "force_source", "unavailable"),
+        force_source=source,
         force_status=getattr(frame, "force_status", "unread"),
         force_error=getattr(frame, "force_error", ""),
         firmware_version=frame.firmware_version,
@@ -153,14 +153,20 @@ def restrict(frame: HandFrame, *, repeated: bool = False) -> UserHandFrame:
     return result
 
 
+def _bimanual_sample_key(frame):
+    return frame.sequence, frame.timestamp_us, getattr(frame, "_force_connection_id", None)
+
+
 def restrict_bimanual(frame: BimanualFrame, *, previous_left=None, previous_right=None) -> UserBimanualFrame:
     """Narrow a two-hand frame; each half goes through :func:`restrict`."""
 
+    left_key = _bimanual_sample_key(frame.left)
+    right_key = _bimanual_sample_key(frame.right)
     return UserBimanualFrame(
         sequence=frame.sequence,
         timestamp_us=frame.timestamp_us,
-        left=restrict(frame.left, repeated=(frame.left.sequence, frame.left.timestamp_us) == previous_left),
-        right=restrict(frame.right, repeated=(frame.right.sequence, frame.right.timestamp_us) == previous_right),
+        left=restrict(frame.left, repeated=previous_left in (left_key, left_key[:2])),
+        right=restrict(frame.right, repeated=previous_right in (right_key, right_key[:2])),
         synchronization_error_ms=frame.synchronization_error_ms,
     )
 
@@ -176,6 +182,9 @@ class UserGlove:
     def start(self) -> "UserGlove":
         self._inner.start()
         return self
+
+    def _start_with_raw_imu_sink(self, sink) -> None:
+        self._inner._start_with_raw_imu_sink(sink)
 
     def read(self, timeout: float | None = None) -> UserHandFrame:
         """Return the next solved pose with its associated tactile scan."""
@@ -195,6 +204,11 @@ class UserGlove:
 
     def health(self) -> DeviceHealth:
         return self._inner.health()
+
+    @property
+    def mesh_vertices_m(self) -> np.ndarray | None:
+        """Latest posed MANO mesh in wrist-relative metres."""
+        return self._inner.mesh_vertices_m
 
     def neutral_joints(self):
         """The resting pose, for a viewer that has nothing to display yet."""
@@ -279,8 +293,8 @@ class UserBimanualGlove:
     def read(self, timeout: float | None = None) -> UserBimanualFrame:
         frame = self._inner.read(timeout)
         pair = restrict_bimanual(frame, previous_left=self._last_left, previous_right=self._last_right)
-        self._last_left = (pair.left.sequence, pair.left.timestamp_us)
-        self._last_right = (pair.right.sequence, pair.right.timestamp_us)
+        self._last_left = _bimanual_sample_key(pair.left)
+        self._last_right = _bimanual_sample_key(pair.right)
         return pair
 
     def health(self):
