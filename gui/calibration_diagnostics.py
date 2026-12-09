@@ -7,6 +7,7 @@ file writes, flushes, and close operations.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
@@ -15,6 +16,8 @@ import os
 from pathlib import Path
 import threading
 import time
+import sys
+import traceback
 from typing import Any
 import uuid
 
@@ -103,6 +106,7 @@ class CalibrationDiagnosticRecorder:
             side: None for side in SIDES
         }
         self._write_failed = False
+        self._events = deque(maxlen=256)
 
     @property
     def status(self) -> dict[str, Any]:
@@ -211,6 +215,7 @@ class CalibrationDiagnosticRecorder:
                 self._last_offered_key = {}
                 self._contexts = {side: None for side in SIDES}
                 self._write_failed = False
+                self._events.clear()
                 thread = threading.Thread(
                     target=self._writer_loop,
                     args=(
@@ -316,6 +321,30 @@ class CalibrationDiagnosticRecorder:
                     return
                 self._thread = None
 
+    def offer_error(self, stage: str, message: str, *, exc_info=None, side=None, step=None) -> bool:
+        """Queue a calibration failure without writing from the caller's thread."""
+        with self._lock:
+            if not self._active or self._write_failed:
+                return False
+            writer = self._thread
+        trace = "".join(traceback.format_exception(*exc_info)) if exc_info and exc_info[0] else None
+        event = {"type": "error", "schema": SCHEMA_ID, "schema_version": SCHEMA_VERSION,
+                 "timestamp_us": time.time_ns() // 1_000, "stage": str(stage),
+                 "side": side, "step": step, "message": str(message), "traceback": trace}
+        with self._lock:
+            if not self._active or self._write_failed or self._thread is not writer:
+                return False
+            self._events.append(event)
+            return True
+
+    def _emit_errors(self) -> None:
+        while True:
+            with self._lock:
+                if not self._events or self._write_failed:
+                    return
+                event = self._events.popleft()
+            self._append_record(event)
+
     def _note_error(self, message: str) -> None:
         with self._lock:
             self._error = message
@@ -374,10 +403,12 @@ class CalibrationDiagnosticRecorder:
             while (not self._stop_event.is_set()
                    and not self._write_failed):
                 self._stop_event.wait(period_s)
+                self._emit_errors()
                 if self._stop_event.is_set():
                     break
                 self._emit_pending()
 
+            self._emit_errors()
             self._flush_pending_on_stop(period_s)
         except Exception as exc:
             self._fail_writer(f"diagnostic writer failed: {exc}")
@@ -503,3 +534,65 @@ class CalibrationDiagnosticRecorder:
             with self._lock:
                 if self._stream is stream:
                     self._stream = None
+
+
+class CalibrationExceptionHooks:
+    """Temporarily observe uncaught calibration exceptions and chain existing hooks."""
+
+    def __init__(self, recorder):
+        self.recorder = recorder
+        self._previous_sys = None
+        self._previous_thread = None
+        self._enabled = False
+
+    @staticmethod
+    def _calibration_trace(tb):
+        while tb is not None:
+            if Path(tb.tb_frame.f_code.co_filename).name == "imu_calibration_gui.py":
+                return True
+            tb = tb.tb_next
+        return False
+
+    def install(self):
+        if self._previous_sys is not None:
+            return
+        self._previous_sys = sys.excepthook
+        self._previous_thread = threading.excepthook
+        self._enabled = True
+        sys.excepthook = self._sys_hook
+        threading.excepthook = self._thread_hook
+
+    def _sys_hook(self, typ, value, tb):
+        try:
+            if self._enabled and self._calibration_trace(tb):
+                self.recorder.offer_error("gui_uncaught", str(value), exc_info=(typ, value, tb))
+        except Exception:
+            pass
+        finally:
+            self._previous_sys(typ, value, tb)
+
+    def _thread_hook(self, args):
+        try:
+            name = getattr(args.thread, "name", "")
+            if self._enabled and (name.startswith("hand2mm-") or self._calibration_trace(args.exc_traceback)):
+                self.recorder.offer_error(name or "calibration_thread", str(args.exc_value),
+                                          exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        except Exception:
+            pass
+        finally:
+            self._previous_thread(args)
+
+    def close(self):
+        if self._previous_sys is None:
+            return
+        self._enabled = False
+        def active_previous(hook, attribute):
+            owner = getattr(hook, "__self__", None)
+            while isinstance(owner, CalibrationExceptionHooks) and not owner._enabled:
+                hook = getattr(owner, attribute)
+                owner = getattr(hook, "__self__", None)
+            return hook
+        if sys.excepthook == self._sys_hook:
+            sys.excepthook = active_previous(self._previous_sys, "_previous_sys")
+        if threading.excepthook == self._thread_hook:
+            threading.excepthook = active_previous(self._previous_thread, "_previous_thread")

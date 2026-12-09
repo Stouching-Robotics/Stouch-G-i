@@ -9,19 +9,11 @@ import copy
 from glove_io.recording import (
     KeypointParquetRecorderWithIMU, SkeletonRenderer, make_hand_result)
 from glove_io.session import (
-    load_session_metadata, session_metadata_path,
-    update_session_metadata, write_session_metadata)
+    load_session_metadata, release_recording_path, reserve_recording_path,
+    session_metadata_path, update_session_metadata, write_session_metadata)
+from common.paths import APP_ROOT as SDK_ROOT
 from common.types import (
     GloveConfig, HandFrame, RecordingResult, RecordingStatus)
-
-
-def _sdk_root(start):
-    for parent in [start, *start.parents]:
-        if (parent / "algorithm").is_dir():
-            return parent
-    raise RuntimeError("cannot locate SDK root")
-
-SDK_ROOT = _sdk_root(Path(__file__).resolve().parent)
 
 
 class SingleRecordingSession:
@@ -53,22 +45,6 @@ class SingleRecordingSession:
             raise ValueError("recording name must not contain a path")
         return self.output_root / session_name / "chunk-000.parquet"
 
-    def _allocate_output_path(self) -> Path:
-        assert self.base_output_path is not None
-        base = self.base_output_path
-        if (self.take_index == 1 and not base.exists()
-                and not session_metadata_path(base).exists()):
-            return base
-        root = base.parent.parent
-        stem = base.parent.name
-        ordinal = max(2, self.take_index)
-        while True:
-            candidate = root / f"{stem}_take_{ordinal:03d}" / base.name
-            if (not candidate.exists()
-                    and not session_metadata_path(candidate).exists()):
-                return candidate
-            ordinal += 1
-
     def start(self, name: str | None = None) -> RecordingStatus:
         if self.state not in {"idle", "saved"}:
             raise RuntimeError(f"cannot start recording from state {self.state}")
@@ -76,14 +52,18 @@ class SingleRecordingSession:
             self.base_output_path = self._new_base_path(name)
             if name is not None and self.state == "saved":
                 self.take_index = 0
-        self.take_index += 1
-        self.output_path = self._allocate_output_path()
-        self.recorder = KeypointParquetRecorderWithIMU(
-            self.output_path,
-            checkpoint_frames=600,
-            side=self.config.side,
-            usb_serial=self.serial_number,
-        )
+        take_index = self.take_index + 1
+        output_path = reserve_recording_path(self.base_output_path, take_index)
+        try:
+            recorder = KeypointParquetRecorderWithIMU(
+                output_path, checkpoint_frames=600, side=self.config.side,
+                usb_serial=self.serial_number)
+        except Exception:
+            release_recording_path(output_path)
+            raise
+        self.take_index = take_index
+        self.output_path = output_path
+        self.recorder = recorder
         self.started_s = None
         self.metadata_written = False
         self.state = "recording"
@@ -169,6 +149,7 @@ class SingleRecordingSession:
             metadata = load_session_metadata(path)
         else:
             metadata = {}
+        release_recording_path(self.recorder.output_path)
         self.state = "saved"
         recording = metadata.get("recording", {})
         return RecordingResult(

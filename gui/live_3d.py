@@ -31,6 +31,7 @@ Dependencies match the lite version: numpy scipy opencv-python PySide6.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import pickle
@@ -59,16 +60,24 @@ else:
 if str(BUNDLE_ROOT) not in sys.path:
     sys.path.insert(0, str(BUNDLE_ROOT))
 
-from gui import APP_VERSION  # noqa: E402
+from gui import APP_VERSION, versioned_window_title  # noqa: E402
 from gui.calibration_selector import select_calibration_files  # noqa: E402
 from gui.qt_viewer import (  # noqa: E402
     QtCanvas, ensure_qapp, pump_events)
-from gui.rendering.tactile import render_hand  # noqa: E402
+from gui.rendering.tactile import fit_tactile_hand_scale, render_hand  # noqa: E402
+from gui.rendering.tactile_overlay import (  # noqa: E402
+    draw_bimanual_tactile_overlay, tactile_card_rects, tactile_cell_for_scale,
+    tactile_development_layout, tactile_grip_rects, tactile_scale_for_cell,
+)
+from gui.rendering.tactile_pressure_hand import (  # noqa: E402
+    PressureHandMapper, draw_pressure_color_points, draw_pressure_tiles,
+)
 from common.frame_pacing import BURST_SPAN_US  # noqa: E402
+from gui.tactile_view import TactileInputs  # noqa: E402
 from common.i18n import L, is_en, set_lang  # noqa: E402
 from common.types import LINK_USB  # noqa: E402
 from sdk import (  # noqa: E402
-    CalibrationError, HandFrame, StreamTimeoutError, get_version)
+    CalibrationError, HandFrame, StreamTimeoutError)
 # The device manager is not on the client SDK's public surface; resolving an
 # explicit ``--serial-port`` reaches it through :mod:`sdk.device`.
 from sdk.device import DeviceManager  # noqa: E402
@@ -489,7 +498,8 @@ def render_frame_live(
         mesh_slots: list[np.ndarray | None] | None = None,
         mesh_faces: np.ndarray | None = None,
         display_mode: str = "bones",
-        size: tuple[int, int] = (W, H)) -> np.ndarray:
+        size: tuple[int, int] = (W, H),
+        compact_hud: bool = False) -> np.ndarray:
     """Render one live frame: background + ground grid + left/right hand slots + HUD.
 
     grid_r: grid/axes radius in metres.  When None it is auto-fitted to the
@@ -520,10 +530,10 @@ def render_frame_live(
         put_text(img, title, (20, 34), 0.9, (255, 246, 240), 2)
     # Without an in-canvas title the HUD starts where the title used to be,
     # so the remaining lines fill that space instead of leaving a gap.
-    top = 66 if title else 34
+    top = 66 if title else (20 if compact_hud else 34)
     for line in hud_lines:
-        put_text(img, line, (20, top), 0.55, (225, 205, 185), 1)
-        top += 24
+        put_text(img, line, (20, top), 0.40 if compact_hud else 0.55, (225, 205, 185), 1)
+        top += 14 if compact_hud else 24
     return img
 
 
@@ -614,7 +624,7 @@ class Live3DViewer:
                  show_tactile_toggle: bool = True,
                  show_orientation_button: bool = False,
                  show_selector_button: bool = False,
-                 show_dongle_reboot_button: bool = False):
+                 show_dongle_reboot_button: bool = False, canvas_parent=None):
         self.view = view_state
         # The reset target is the state with which this particular window was
         # opened (including values loaded from its view JSON), not hard-coded
@@ -659,6 +669,14 @@ class Live3DViewer:
         self._root_limits_callback = None
         self._root_limits_blending_callback = None
         self._fist_correction_callback = None
+        self._replay_frame = None
+        self._replay_panel_mode = "off"
+        self._default_tactile_panel = "linear_matrix"
+        self._newton_surface = True
+        self._replay_surface_mode = "none"
+        self._replay_surface_mappers = {}
+        self._live_tactile_scale = None
+        self._tactile_resize = None
         self._kpts_slots = np.asarray(initial_slots, np.float32).reshape(2, 21, 3)
         self._mesh_slots: list[np.ndarray | None] = [None, None]
         if initial_mesh_vertices is not None:
@@ -693,7 +711,7 @@ class Live3DViewer:
         # "Stouch Glove V1.2.0 (SDK v1.2.0)"); the in-canvas HUD title is
         # drawn only when show_title_in_canvas.
         self._qcanvas = QtCanvas(
-            self, f"{self.title} (SDK v{get_version()})", W, H,
+            self, versioned_window_title(title), W, H,
             display_modes=self._display_mode_options(),
             display_mode=self.display_mode,
             show_baseline=show_baseline,
@@ -703,7 +721,7 @@ class Live3DViewer:
             show_tactile_toggle=show_tactile_toggle,
             show_orientation_button=show_orientation_button,
             show_selector_button=show_selector_button,
-            show_dongle_reboot_button=show_dongle_reboot_button)
+            show_dongle_reboot_button=show_dongle_reboot_button, parent=canvas_parent)
         self._refresh_canvas_size()
         self._canvas = self._draw()
         self._qcanvas.set_canvas(self._canvas)
@@ -738,7 +756,90 @@ class Live3DViewer:
         cam.pan_px = list(self.view.pan_px)
         return cam
 
+    def _tactile_grip_at(self, x, y):
+        """The resize handle under the cursor, ready to drive a drag.
+
+        The cards are composite images inside the frame, not widgets, so their
+        geometry belongs to the overlay renderer; asking it here keeps one
+        source of truth for where a card is and therefore for where its
+        handle is.
+        """
+        frames = self._resizable_tactile_frames()
+        if not frames:
+            return None
+        # Must be the canvas the overlay was actually drawn into -- the overlay
+        # is rendered from the real buffer's shape -- or the handles would be
+        # computed for one size and drawn at another, and stop responding.
+        shape = (self.canvas_h, self.canvas_w)
+        layout = self._tactile_layout(shape)
+        handles = tactile_grip_rects(shape, frames, self.tactile_scale, layout)
+        cards = tactile_card_rects(shape, frames, self.tactile_scale, layout)
+        start_cell = tactile_cell_for_scale(self.tactile_scale, shape, layout)
+        for side, (x0, y0, x1, y1) in handles.items():
+            if x0 <= x < x1 and y0 <= y < y1:
+                card = cards[side]
+                # The drag is measured from the card's outer edge and its
+                # bottom -- the two sides that stay put while it grows.
+                anchor_x = float(card[0] if side == "left" else card[2])
+                top = layout is not None and layout[side] == "top"
+                anchor_y = float(card[1] if top else card[3])
+                return {
+                    "anchor_x": anchor_x,
+                    "anchor_y": anchor_y,
+                    "span_x": max(abs(float(x) - anchor_x), 1.0),
+                    "span_y": max(abs(anchor_y - float(y)), 1.0),
+                    "start_cell": start_cell,
+                    "top": top,
+                    "layout": layout,
+                }
+        return None
+
+    def _drag_tactile_resize(self, x, y) -> None:
+        """Resize the cards so the handle keeps following the cursor.
+
+        Both directions count: the handle travels sideways as the card widens
+        and upwards as it grows taller, and whichever way the cursor was
+        pulled furthest sets the size.  Sliding only sideways therefore
+        resizes, and so does pulling only upwards.
+
+        The size is chosen in cell steps rather than by scaling the current
+        scale: on a 1280x720 canvas a card runs out of frame after about a
+        quarter more growth, so a scale-driven drag would stall while the
+        cursor was still travelling.  The scale is derived back out of the
+        cell, because it is the only size the painter is handed.
+        """
+        drag = self._tactile_resize
+        ratio = max(
+            abs(float(x) - drag["anchor_x"]) / drag["span_x"],
+            max(0.0, (float(y) - drag["anchor_y"]) if drag["top"]
+                else (drag["anchor_y"] - float(y))) / drag["span_y"],
+        )
+        cell = int(round(drag["start_cell"] * ratio))
+        shape = (self.canvas_h, self.canvas_w)
+        layout = drag["layout"]
+        scale = float(np.clip(
+            tactile_scale_for_cell(cell, shape, layout),
+            TACTILE_SCALE_MIN, TACTILE_SCALE_MAX))
+        if tactile_cell_for_scale(scale, shape, layout) == tactile_cell_for_scale(
+                self.tactile_scale, shape, layout):
+            return
+        self.tactile_scale = scale
+        self._redraw_requested = True
+
     def _on_mouse(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            grip = self._tactile_grip_at(x, y)
+            if grip is not None:
+                self._tactile_resize = grip
+                return
+        elif event == cv2.EVENT_MOUSEMOVE and self._tactile_resize is not None:
+            if flags & cv2.EVENT_FLAG_LBUTTON:
+                self._drag_tactile_resize(x, y)
+                return
+            self._tactile_resize = None
+        elif event == cv2.EVENT_LBUTTONUP and self._tactile_resize is not None:
+            self._tactile_resize = None
+            return
         if event == cv2.EVENT_MOUSEWHEEL:
             delta = (flags >> 16) & 0xFFFF
             if delta & 0x8000:              # high bit set -> scroll down; reinterpret as signed negative
@@ -916,7 +1017,8 @@ class Live3DViewer:
             mesh = np.asarray(vertices, dtype=np.float32).reshape(-1, 3)
             rotation = self._display_rotations[slot]
             if rotation is not None and np.isfinite(mesh).all():
-                mesh = rotation.apply(mesh).astype(np.float32)
+                wrist = self._kpts_slots[slot, 0]
+                mesh = (rotation.apply(mesh - wrist) + wrist).astype(np.float32)
             slots[slot] = mesh
         return slots
 
@@ -929,10 +1031,88 @@ class Live3DViewer:
             return np.zeros(3, dtype=np.float32)
         return np.mean(np.asarray(wrists, dtype=np.float32), axis=0)
 
+    def _is_replaying(self):
+        return (getattr(self, "_replay_frame", None) is not None
+                or getattr(getattr(self, "_qcanvas", None), "_replay_active", False) is True)
+
+    def present_recorded_frame(self, recording, frame):
+        self.set_replay_frame(frame, metadata=getattr(recording, "metadata", None))
+
+    def set_replay_frame(self, frame, *, metadata=None):
+        """Present a ReplayViewportFrame: wrist-relative joints and meshes in metres.
+
+        The same live display placement is applied to both historical joints
+        and reconstructed historical meshes. Invalid/missing hands are empty;
+        live meshes and live pressure are never substituted for missing data.
+        """
+        joints = np.asarray(frame.joints_m, dtype=np.float32)
+        if joints.shape != (2, 21, 3):
+            raise ValueError("replay joints must have shape (2, 21, 3)")
+        joints = joints.copy()
+        valid = tuple(frame.valid)
+        if len(valid) != 2:
+            raise ValueError("replay valid must have two slots")
+        raw_meshes = frame.mesh_vertices_m or {}
+        meshes = [None, None]
+        for slot, side in enumerate(("left", "right")):
+            if not valid[slot] or not np.isfinite(joints[slot]).all():
+                joints[slot] = np.nan
+                continue
+            mesh = raw_meshes.get(side)
+            if mesh is not None:
+                mesh = np.asarray(mesh, dtype=np.float32)
+                if mesh.shape == (778, 3) and np.isfinite(mesh).all():
+                    meshes[slot] = mesh.copy()
+
+        # A shallow controller snapshot carries the same display settings but
+        # owns its pose arrays and display caches. Do not replace live state.
+        snapshot = copy.copy(self)
+        snapshot._kpts_slots, snapshot._mesh_slots = joints, meshes
+        for name in ("_bimanual_slots_cache", "_bimanual_mesh_slots_cache"):
+            if hasattr(snapshot, name):
+                setattr(snapshot, name, None)
+        display_joints = np.asarray(snapshot._display_slots(), dtype=np.float32).copy()
+        display_meshes = [None if mesh is None else np.asarray(mesh, dtype=np.float32).copy()
+                          for mesh in snapshot._display_mesh_slots()]
+        sides = tuple(side for side, present in zip(
+            ("left", "right"), getattr(frame, "present", valid)) if present)
+        self._replay_frame = {
+            "joints": display_joints,
+            "meshes": display_meshes,
+            "sides": sides,
+            "tactile": TactileInputs.recorded(
+                frame, sides, metadata or {},
+                prefer_processed=getattr(self, "use_baseline", True)),
+        }
+        self._redraw_requested = True
+
+    def begin_replay_tactile(self, panel, surface):
+        self._live_tactile_scale = self.tactile_scale
+        self.set_replay_tactile_modes(panel, surface)
+
+    def set_replay_tactile_modes(self, panel, surface):
+        self._replay_panel_mode = panel
+        self._replay_surface_mode = surface
+        self._tactile_resize = None
+        self._redraw_requested = True
+
+    def end_replay(self):
+        # Resume rendering the latest live data without altering the camera.
+        self._replay_frame = None
+        if self._live_tactile_scale is not None:
+            self.tactile_scale = self._live_tactile_scale
+            self._live_tactile_scale = None
+            self.set_replay_tactile_modes("off", "none")
+        self._tactile_resize = None
+        self._redraw_requested = True
+
     def _controlled_display_slots(self) -> np.ndarray:
         """Final display joints with the hand-only UI transform applied."""
-        slots = np.asarray(self._display_slots(), dtype=np.float32).copy()
-        pivot = self._model_control_pivot(slots)
+        replay = getattr(self, "_replay_frame", None)
+        slots = np.asarray(replay["joints"] if replay is not None else self._display_slots(),
+                           dtype=np.float32).copy()
+        pivot = (Live3DViewer._model_control_pivot(slots) if replay is not None
+                 else self._model_control_pivot(slots))
         for index, slot in enumerate(slots):
             if np.isfinite(slot).all():
                 slots[index] = (
@@ -942,10 +1122,13 @@ class Live3DViewer:
 
     def _controlled_display_mesh_slots(self) -> list[np.ndarray | None]:
         """Apply the identical hand-only transform to full-hand meshes."""
-        source_slots = np.asarray(self._display_slots(), dtype=np.float32)
-        pivot = self._model_control_pivot(source_slots)
+        replay = getattr(self, "_replay_frame", None)
+        source_slots = np.asarray(replay["joints"] if replay is not None else self._display_slots(), dtype=np.float32)
+        pivot = (Live3DViewer._model_control_pivot(source_slots) if replay is not None
+                 else self._model_control_pivot(source_slots))
         result: list[np.ndarray | None] = [None, None]
-        for index, mesh in enumerate(self._display_mesh_slots()):
+        meshes = replay["meshes"] if replay is not None else self._display_mesh_slots()
+        for index, mesh in enumerate(meshes):
             if mesh is not None and np.isfinite(mesh).all():
                 points = np.asarray(mesh, dtype=np.float32).reshape(-1, 3)
                 result[index] = (
@@ -964,12 +1147,14 @@ class Live3DViewer:
         grid_r = max(0.1, self.view.dist * 0.5)
         img = render_frame_live(
             self._camera(), self._controlled_display_slots(),
-            self._hud_lines(),
+            ([L("录制回放", "Replay"), *self._tactile_hud()] if getattr(self, "_replay_frame", None) is not None else self._hud_lines()),
             self.title if self._show_title_in_canvas else None,
             grid_r=grid_r, grid_basis=self._grid_basis(),
             mesh_slots=self._controlled_display_mesh_slots(),
             mesh_faces=self._mesh_faces,
-            display_mode=self.display_mode, size=(w, h))
+            display_mode=self.display_mode, size=(w, h),
+            compact_hud=(h < 520 and getattr(self, "tactile_panel_mode", "off")
+                         in {"matrix", "linear_matrix"}))
         # Bottom-anchored: only the distance from the edge follows the canvas,
         # the font size does not (see render_frame_live on size).
         put_text(img, L(
@@ -1013,8 +1198,100 @@ class Live3DViewer:
         self._qcanvas.retranslate()
         self._redraw_requested = True
 
+    def _tactile_inputs(self, live):
+        replay = getattr(self, "_replay_frame", None)
+        if replay is not None:
+            return replay["tactile"]
+        return TactileInputs({}, {}, {}) if self._is_replaying() else live
+
+    def _tactile_choices(self):
+        if self._is_replaying():
+            return self._replay_panel_mode, self._replay_surface_mode
+        return (getattr(self, "tactile_panel_mode", getattr(self, "_default_tactile_panel", "matrix")),
+                getattr(self, "pressure_display_mode", "none"))
+
+    @staticmethod
+    def _tactile_card_frames(data, mode):
+        if mode == "matrix":
+            return data.adc
+        if mode == "linear_matrix":
+            return data.raw
+        return {}
+
+    def _resizable_tactile_frames(self):
+        if not self._is_replaying():
+            return {}
+        return self._tactile_card_frames(self._tactile_inputs(None), self._tactile_choices()[0])
+
+    def _tactile_layout(self, shape):
+        return self._tactile_resize["layout"] if self._tactile_resize is not None else None
+
+    def _pressure_mapper(self, side):
+        live_mapper = getattr(self, "_pressure_mappers", {}).get(side)
+        if live_mapper is not None:
+            return live_mapper
+        if side not in self._replay_surface_mappers:
+            mapper = None
+            faces = _load_mano_faces(side)
+            if faces is not None:
+                try:
+                    mapper = PressureHandMapper(side, faces, BUNDLE_ROOT / "assets/hand")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f"[Pressure view warning] Cannot prepare {side} hand map: {exc}",
+                          file=sys.stderr)
+            self._replay_surface_mappers[side] = mapper
+        return self._replay_surface_mappers[side]
+
+    def _draw_tactile_surface(self, img, data, mode, *, newtons=False):
+        if mode == "none" or self.display_mode != "hand":
+            return
+        frames = data.force if newtons else data.adc
+        corrected = data.corrected if isinstance(data.corrected, dict) else {
+            side: data.corrected for side in ("left", "right")}
+        meshes = self._controlled_display_mesh_slots()
+        mappers = getattr(self, "_pressure_mappers", {})
+        if self._is_replaying():
+            mappers = {side: self._pressure_mapper(side)
+                       for side, mesh in zip(("left", "right"), meshes)
+                       if mesh is not None and frames.get(side) is not None}
+        if not mappers:
+            return
+        draw = draw_pressure_tiles if mode == "tiles" else draw_pressure_color_points
+        args = img, self._camera(), meshes, frames, mappers, corrected
+        if newtons:
+            draw(*args, newtons=True)
+        else:
+            draw(*args, threshold=float(self.tactile_threshold))
+
+    def _draw_tactile_matrix(self, img, data, mode, draw=draw_bimanual_tactile_overlay):
+        frames = self._tactile_card_frames(data, mode)
+        if not frames:
+            return
+        options = dict(threshold=self.tactile_threshold, scale=self.tactile_scale,
+                       layout=self._tactile_layout(img.shape))
+        if mode == "linear_matrix":
+            draw(img, frames, baseline_corrected=False, linear_fitted=True,
+                 force_frames=data.force, threshold_baselines=data.baselines, **options)
+        else:
+            draw(img, frames, baseline_corrected=data.corrected, **options)
+
+    def _tactile_hud(self):
+        replay = self._replay_frame
+        if replay is None:
+            return []
+        panel, surface = self._tactile_choices()
+        if panel == "linear_matrix" or (self._newton_surface and surface != "none"):
+            return replay["tactile"].force_source_labels(replay["sides"])
+        return []
+
     def _draw_tactile(self, img: np.ndarray) -> None:
         """Fixed 2D tactile overlay at the lower-left corner: never rotates, only resizes."""
+        if self._is_replaying():
+            panel, surface = self._tactile_choices()
+            inputs = self._tactile_inputs(None)
+            self._draw_tactile_surface(img, inputs, surface, newtons=self._newton_surface)
+            self._draw_tactile_matrix(img, inputs, panel)
+            return
         # Anchors come from the buffer being drawn into rather than from
         # self.canvas_h, so they cannot disagree with it.
         h = img.shape[0]
@@ -1037,7 +1314,7 @@ class Live3DViewer:
         # maths, which the grip hit-test and the drag in the bimanual viewers
         # have to invert, and scaling it in one place would detach the handle
         # from the card.
-        s = self.tactile_scale
+        s = fit_tactile_hand_scale(img.shape, self.tactile_scale)
         tw = max(1, int(round(hand_img.shape[1] * s)))
         th = max(1, int(round(hand_img.shape[0] * s)))
         scaled = cv2.resize(hand_img, (tw, th), interpolation=cv2.INTER_LINEAR)
@@ -1123,7 +1400,7 @@ class Live3DViewer:
             return True
         return now - self._last_redraw_s >= self._redraw_interval_s
 
-    def tick(self) -> bool:
+    def tick(self, *, process_events=True) -> bool:
         if self.exit_requested:
             return False
         now = time.monotonic()
@@ -1145,7 +1422,8 @@ class Live3DViewer:
             # iteration even when no new data arrived, starving the render
             # thread (this shows up as a stuttering 3D view).
             self._qcanvas.set_canvas(self._canvas)
-        pump_events()
+        if process_events:
+            pump_events()
         return not self.exit_requested
 
     def close(self):

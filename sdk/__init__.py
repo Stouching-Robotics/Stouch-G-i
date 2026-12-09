@@ -37,7 +37,7 @@ from sdk.user_facade import (
     UserHandFrame as HandFrame,
 )
 
-__version__ = "2.5.3"
+__version__ = "2.5.12"
 
 
 def get_version() -> str:

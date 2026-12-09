@@ -58,6 +58,9 @@ else:
 if str(BUNDLE_ROOT) not in sys.path:
     sys.path.insert(0, str(BUNDLE_ROOT))
 
+from gui.calibration_diagnostics import CalibrationExceptionHooks  # noqa: E402
+from common.motion_stability import DEFAULT_STABLE_RMS_DEG, MOTION_WINDOW_FRAMES, STABLE_HOLD_S
+
 from common.enums import (  # noqa: E402
     MoCapCalibrateInstallationType,
     MoCapCalibrateRootType,
@@ -88,7 +91,7 @@ from sdk.calibration import (  # noqa: E402
     default_out_path,
     get_average_rotation,
 )
-from gui import APP_VERSION  # noqa: E402
+from gui import APP_VERSION, versioned_window_title  # noqa: E402
 from gui.calibration_pose_preview import (  # noqa: E402
     CalibrationPosePreview,
     PREVIEW_HEIGHT,
@@ -383,7 +386,7 @@ def vertical_pair_impossibility(base, up_pose: R | None,
 # Auto-capture: a step must hold its "ready" conditions (motion RMS below the
 # threshold and, for root poses, the live angle inside the good band) for this
 # long before the capture fires, so a brief accidental pass cannot trigger it.
-_AUTO_STABLE_DURATION_S = 1.0
+_AUTO_STABLE_DURATION_S = STABLE_HOLD_S
 # Give the operator time to read each new pose before testing its readiness.
 # This is separate from the continuous stable hold required for auto-capture.
 _POSE_PRESENTATION_DURATION_S = 1.0
@@ -393,7 +396,7 @@ _AUTO_COMPUTE_RETRY_S = 2.0
 # A capture step needs at least this many buffered frames before the motion
 # RMS reading is trustworthy (compute_motion_rms returns 0.0 while the buffer
 # warms up, which would otherwise look like a perfectly still hand).
-_AUTO_MIN_FRAMES = 30
+_AUTO_MIN_FRAMES = MOTION_WINDOW_FRAMES
 _CALIBRATION_COMPUTE_LOCK = threading.Lock()
 
 
@@ -854,6 +857,23 @@ def calibration_output_with_name(current_output: Path, filename: str) -> Path:
     return Path(current_output).parent / value
 
 
+def _record_calibration_failure(controller, stage, message, exc_info=None):
+    recorder = getattr(controller, "_diagnostic_recorder", None)
+    if recorder is not None:
+        try:
+            from common.calibration_workflow import step_id
+            index = getattr(controller, "current_step", None)
+            if index is None and getattr(controller, "hands", None):
+                index = min(hand.current_step for hand in controller.hands.values())
+            steps = getattr(controller, "_steps", ())
+            step = steps[index] if isinstance(index, int) and 0 <= index < len(steps) else None
+            recorder.offer_error(stage, message, exc_info=exc_info,
+                                 side=getattr(controller, "side", None),
+                                 step=step_id(step.flow, step.trigger) if step else None)
+        except Exception:
+            pass  # Diagnostics must never disrupt calibration.
+
+
 class CalibrationController:
     """Own the existing HAND calibration engine while the Qt window stays responsive.
 
@@ -897,7 +917,7 @@ class CalibrationController:
         self._motion_text = ("运动 RMS：--", "Motion RMS: --")
         self.stream_fps = 0.0
         self.auto_capture = True
-        self.rms_threshold = 1.0
+        self.rms_threshold = DEFAULT_STABLE_RMS_DEG
         self._total_rms = 0.0
         self._worst_rms = 0.0
         self._auto_stable_since: float | None = None
@@ -1079,6 +1099,7 @@ class CalibrationController:
                    - (time.monotonic() - self._pose_presented_at))
 
     def reject_pose_presentation(self, message: str) -> None:
+        _record_calibration_failure(self, "pose_presentation", message, sys.exc_info())
         with self._lock:
             self.reset_pose_wait()
             self.auto_capture = False
@@ -1103,6 +1124,7 @@ class CalibrationController:
             except BaseException as exc:  # Keep background errors inside the GUI.
                 message = (str(getattr(exc, "user_message", None) or exc).strip()
                            or exc.__class__.__name__)
+                _record_calibration_failure(self, name, message, sys.exc_info())
                 with self._lock:
                     self._error = (message, message)
                     self._status = ("操作失败。", "Operation failed.")
@@ -1117,7 +1139,14 @@ class CalibrationController:
                     self._activity = None
 
         self._worker = threading.Thread(target=run, name=name, daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException as exc:
+            _record_calibration_failure(self, name + ":start", str(exc), sys.exc_info())
+            with self._lock:
+                self.busy = False
+                self._activity = None
+            raise
         return True
 
     def reset_session(self, status: tuple[str, str] | None = None) -> bool:
@@ -1197,6 +1226,7 @@ class CalibrationController:
             return self.output
 
     def report_error(self, message: str) -> None:
+        _record_calibration_failure(self, "stage_failure", message, sys.exc_info())
         with self._lock:
             self._error = (str(message), str(message))
             self._status = ("操作失败。", "Operation failed.")
@@ -1612,7 +1642,7 @@ class CalibrationController:
         simple_level = (getattr(self.args, "calibration_workflow", "simplified") == "simplified"
                         and self.step.trigger == MoCapCalibrateRootType.HORIZONTAL)
         imu_ids = (0,) if self.step.flow == "root" and not simple_level else None
-        total_rms, worst_rms = compute_motion_rms(backend.hand.buffer, 30, imu_ids=imu_ids)
+        total_rms, worst_rms = compute_motion_rms(backend.hand.buffer, MOTION_WINDOW_FRAMES, imu_ids=imu_ids)
         with self._lock:
             self.stream_fps = fps
             self._total_rms = total_rms
@@ -2065,7 +2095,7 @@ class BimanualCalibrationController:
         self.side = "dual"
         self._steps = self.hands["left"]._steps
         self.auto_capture = True
-        self.rms_threshold = 1.0
+        self.rms_threshold = DEFAULT_STABLE_RMS_DEG
         self.replace_output = bool(args.force)
         self._output_dir = getattr(args, "output_dir", None) or (
             PROJECT_ROOT / "calibration")
@@ -2138,6 +2168,7 @@ class BimanualCalibrationController:
             except BaseException as exc:  # Keep background errors inside the GUI.
                 message = (str(getattr(exc, "user_message", None) or exc).strip()
                            or exc.__class__.__name__)
+                _record_calibration_failure(self, name, message, sys.exc_info())
                 with self._lock:
                     self._error = (message, message)
                     self._status = ("操作失败。", "Operation failed.")
@@ -2156,7 +2187,14 @@ class BimanualCalibrationController:
                             hand._activity = None
 
         self._worker = threading.Thread(target=run, name=name, daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException as exc:
+            _record_calibration_failure(self, name + ":start", str(exc), sys.exc_info())
+            with self._lock:
+                self._busy = False
+                self._activity = None
+            raise
         return True
 
     def _default_pair_base(self) -> str:
@@ -2195,6 +2233,7 @@ class BimanualCalibrationController:
         self._error = ("", "")
 
     def report_error(self, message: str) -> None:
+        _record_calibration_failure(self, "stage_failure", message, sys.exc_info())
         with self._lock:
             self._error = (str(message), str(message))
             self._status = ("操作失败。", "Operation failed.")
@@ -2873,6 +2912,7 @@ class CalibrationWindow(QWidget):
         self._gloves: dict[str, dict] = {}
         # 连接在后台 worker 里完成，端口要等握手结束才能记进 _gloves。
         self._pending: list[tuple[CalibrationController, str | None]] = []
+        self._secondary_connection_error = ""
         # 单手标定时真正参与的那一只（两只都插着时由用户选择）。
         self._participant_port: str | None = None
         # 同侧两只已经问过用户的那一组端口，避免每 120ms 重复弹窗。
@@ -2889,9 +2929,11 @@ class CalibrationWindow(QWidget):
         self._finished = False
         self._diagnostic_recorder = None
         self._diagnostic_hands = {}
+        self._diagnostic_hooks = None
 
         self._build_ui()
         self._retranslate_ui()
+        self._diagnostic_check.setChecked(True)
         self.refresh_devices()
         self._on_tick()
 
@@ -3093,6 +3135,7 @@ class CalibrationWindow(QWidget):
         left_layout.addWidget(self._output_name_label)
         self._output_name = QLineEdit()
         self._output_name.setText(self._controller.output.name)
+        self._displayed_output = (self._controller, self._controller.output.name)
         left_layout.addWidget(self._output_name)
         self._output_path = QLabel()
         self._wrap(self._output_path)
@@ -3257,9 +3300,8 @@ class CalibrationWindow(QWidget):
         main.setSizes([390, 700])
 
     def _retranslate_ui(self) -> None:
-        self.setWindowTitle(
-            L("Stouch Glove标定程序", "Stouch Glove Calibration")
-            + f" V{APP_VERSION} (SDK v{get_version()})")
+        self.setWindowTitle(versioned_window_title(
+            L("Stouch Glove标定程序", "Stouch Glove Calibration")))
         self._app_title.setText(
             L("Stouch Glove标定程序", "Stouch Glove Calibration"))
         self._app_subtitle.setText(
@@ -3429,7 +3471,10 @@ class CalibrationWindow(QWidget):
         self._mode_combo.blockSignals(True)
         self._mode_combo.setCurrentIndex(1 if self._dual_mode else 0)
         self._mode_combo.blockSignals(False)
-        self._output_name.setText(self._active_controller_output_name())
+        selected_output = (self._active_controller(), self._active_controller_output_name())
+        if selected_output != self._displayed_output:
+            self._output_name.setText(selected_output[1])
+            self._displayed_output = selected_output
 
     def _mode_selected(self, index: int) -> None:
         """Apply the mode the user picked from the combo.
@@ -3536,6 +3581,7 @@ class CalibrationWindow(QWidget):
                 intro + " " + L("绑定：", "Bindings: ")
                 + format_glove_bindings(bindings))
         except Exception as exc:
+            _record_calibration_failure(self._controller, "device_refresh", str(exc), sys.exc_info())
             self._detected_serials = {}
             self._detected_ports = {}
             self._detected_combo.clear()
@@ -3562,14 +3608,12 @@ class CalibrationWindow(QWidget):
         if answer != QMessageBox.Yes:
             return
         self._detach_diagnostics()
-        if self._diagnostic_recorder is not None:
-            self._diagnostic_recorder.stop()
-        self._diagnostic_check.setChecked(False)
         self._drop_dual_pair()
         for record in self._gloves.values():
             record["controller"].release_from_dual()
             record["controller"].reset_session()
         self._gloves.clear()
+        self._secondary_connection_error = ""
         self._participant_port = None
         self._prompted_ports = frozenset()
         self._glove_signature = frozenset()
@@ -3626,6 +3670,7 @@ class CalibrationWindow(QWidget):
     def _adopt_pair(self, pair: dict[str, str]) -> None:
         """Hand both connected hands to a dual coordinator, without reconnecting."""
         controller = BimanualCalibrationController(self._args)
+        controller._diagnostic_recorder = self._diagnostic_recorder
         controller.adopt({
             side: self._gloves[port]["controller"]
             for side, port in pair.items()})
@@ -3715,8 +3760,8 @@ class CalibrationWindow(QWidget):
             return
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
-        box.setWindowTitle(L("选择参与标定的手套",
-                             "Choose the Glove to Calibrate"))
+        box.setWindowTitle(versioned_window_title(
+            L("选择参与标定的手套", "Choose the Glove to Calibrate")))
         result = self._classify_connected()
         if result["duplicates"]:
             port = result["duplicates"][0]
@@ -3773,6 +3818,7 @@ class CalibrationWindow(QWidget):
                   "Cleared all binding records ({path}).").format(path=path)
                 + " " + format_glove_bindings(bindings))
         except Exception as exc:
+            _record_calibration_failure(self._controller, "clear_bindings", str(exc), sys.exc_info())
             self._binding_status.setText(
                 L("清除绑定失败：{exc}", "Clearing bindings failed: {exc}")
                 .format(exc=exc))
@@ -3794,6 +3840,7 @@ class CalibrationWindow(QWidget):
         """
         if len(self._gloves) >= 2 or self._pending:
             return
+        self._secondary_connection_error = ""
         label = self._detected_combo.currentText()
         serial_number = self._detected_serials.get(label)
         if serial_number is None and self._detected_serials:
@@ -3811,6 +3858,7 @@ class CalibrationWindow(QWidget):
             return
         controller = (self._controller if not self._is_claimed(self._controller)
                       else CalibrationController(self._args))
+        controller._diagnostic_recorder = self._diagnostic_recorder
         self._apply_ui_settings(controller)
         self._pending.append((controller, selected_port))
         if selected_port:
@@ -3834,8 +3882,13 @@ class CalibrationWindow(QWidget):
             if not controller.connected:
                 if controller.busy:
                     remaining.append((controller, port))
-                # A connect that finished without connecting has already put
-                # its error on screen; it is simply dropped here.
+                elif self._gloves:
+                    error = controller.snapshot()["error"]
+                    if error:
+                        device = port or L("第二只手套", "second glove")
+                        self._secondary_connection_error = L(
+                            "连接 {device} 失败：{error}", "Could not connect {device}: {error}"
+                        ).format(device=device, error=error)
                 continue
             backend = controller.backend
             resolved = (port
@@ -3882,6 +3935,9 @@ class CalibrationWindow(QWidget):
 
     def _diagnostic_toggled(self, enabled: bool) -> None:
         if not enabled:
+            if self._diagnostic_hooks is not None:
+                self._diagnostic_hooks.close()
+                self._diagnostic_hooks = None
             self._detach_diagnostics()
             if self._diagnostic_recorder is not None:
                 self._diagnostic_recorder.stop()
@@ -3896,9 +3952,14 @@ class CalibrationWindow(QWidget):
             status = self._diagnostic_recorder.status
             if not status.get("active"):
                 raise RuntimeError(status.get("error") or "Diagnostic recorder did not start")
+            self._diagnostic_hooks = CalibrationExceptionHooks(self._diagnostic_recorder)
+            self._diagnostic_hooks.install()
             self._diagnostic_status.setText(str(path))
             self._update_diagnostics()
         except Exception as exc:
+            if self._diagnostic_hooks is not None:
+                self._diagnostic_hooks.close()
+                self._diagnostic_hooks = None
             self._detach_diagnostics()
             if self._diagnostic_recorder is not None:
                 self._diagnostic_recorder.stop()
@@ -3911,6 +3972,10 @@ class CalibrationWindow(QWidget):
         recorder = self._diagnostic_recorder
         if recorder is None or not self._diagnostic_check.isChecked():
             return
+        for controller in self._owned_controllers():
+            controller._diagnostic_recorder = recorder
+        if self._dual_controller is not None:
+            self._dual_controller._diagnostic_recorder = recorder
         current = {}
         for controller in self._glove_controllers():
             if controller.connected and controller.backend is not None:
@@ -4005,7 +4070,8 @@ class CalibrationWindow(QWidget):
             else step.action)
 
         self._status_text.setText(state["status"])
-        self._error_text.setText(state["error"])
+        self._error_text.setText("\n".join(filter(
+            None, (state["error"], self._secondary_connection_error))))
 
         self._progress.setValue(round(state["progress"] * 100))
         self._output_path.setText(state["output"])
@@ -4315,16 +4381,24 @@ class CalibrationWindow(QWidget):
         # unstopped timer would keep ticking a window nobody can see any more.
         self._timer.stop()
         self._detach_diagnostics()
-        if self._diagnostic_recorder is not None:
-            self._diagnostic_recorder.stop()
         # Whoever holds the hands shuts them down, so give the pair back first:
         # one holder, one shutdown.  Shutting the coordinator down in place
         # would instead empty its ``hands`` while leaving itself referenced and
         # ``_dual_mode`` True, and every later tick would index ``hands["left"]``
         # of a coordinator that owns nothing (the reported ``KeyError: 'left'``).
-        self._drop_dual_pair()
-        for controller in self._owned_controllers():
-            controller.shutdown()
+        try:
+            self._drop_dual_pair()
+            for controller in self._owned_controllers():
+                controller.shutdown()
+        except BaseException as exc:
+            _record_calibration_failure(self._controller, "shutdown", str(exc), sys.exc_info())
+            raise
+        finally:
+            if getattr(self, "_diagnostic_hooks", None) is not None:
+                self._diagnostic_hooks.close()
+                self._diagnostic_hooks = None
+            if self._diagnostic_recorder is not None:
+                self._diagnostic_recorder.stop()
         ev.accept()
 
 

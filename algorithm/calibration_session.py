@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from common.paths import SDK_ROOT
+from common.paths import APP_ROOT
 from common.errors import CalibrationError, CalibrationQualityError
 from common.calibration_workflow import invalidated_step_ids
 from common.types import (
@@ -22,7 +22,7 @@ from algorithm.imu_calibrate_cli import (
     ImuCalibrationCLI, compute_motion_rms)
 
 
-PROJECT_ROOT = SDK_ROOT
+PROJECT_ROOT = APP_ROOT
 
 def _step_specs(side: str, workflow: str = "simplified", include_return_open: bool = False) -> tuple:
     """Root wizard steps with a per-side yaw direction for a palm-facing grip.

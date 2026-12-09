@@ -1,164 +1,83 @@
 {
-  "sdk_version": "2.5.3",
+  "sdk_version": "2.5.12",
   "python_abi": "cp310",
   "platforms": [
+    "linux.aarch64",
     "linux.x86_64",
     "windows.x86_64"
   ],
   "protected_files": {
     "algorithm/glove_21_live_lite.py": {
-      "method": "cython",
-      "source_sha256": "3dd9403c8d9da0b0f61ab7b7b3a4ed9da2cb632c2f2c0c9a11af56f552a3dc3b",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/glove_21_live_lite.cp310-win_amd64.pyd",
-          "sha256": "c430baf49290a0ae5633d57787b3aab5c01df4ae90670203fa47cabe47967eb5"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/glove_21_live_lite.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "27f9312279f4a97b3358e41339020b0c5601139ddc39817126defc71d810179f"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/glove_21_live_lite.py",
+      "source_sha256": "60ff0bdbb6001fdc46f23acd3faf064b4b3480657c8371303eada5092957d3fa",
+      "sha256": "8aeac224acca61a7f96c9be7f19e78a7b7cbb3dce9ce5b6f2ff3d33740e71d81"
     },
     "algorithm/hand/safety.py": {
-      "method": "cython",
-      "source_sha256": "d3b986a722a1f93990105d1a90b1214d4ae7ba7a7478a0929c799825c3b255f1",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/hand/safety.cp310-win_amd64.pyd",
-          "sha256": "dbc16e31ddc1b433f153dd368b49dca66e7b303963f74dd24ccd157f7aef8322"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/hand/safety.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "375f69d43023ae24248346200f89f7da3cc32cdf04473cde0bb9a8d952c433a1"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/hand/safety.py",
+      "source_sha256": "d885c4219d84b0d5bd0f30687fa6c73b1281a19b3a9af1682a697a70603712ec",
+      "sha256": "d3be74c5070811734c7b703847c2512d37a0dbc175e570304a3a5eb3a061ec89"
     },
     "algorithm/imu_warmup.py": {
-      "method": "cython",
-      "source_sha256": "2ba24b44e805d77ed7dca321559f5c679c4c88bfddbb1d3784b9731137a734f8",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/imu_warmup.cp310-win_amd64.pyd",
-          "sha256": "ba51e1ada0ae614bb3358d6c52fe994d71ff9e7c7aaec07a91f29b677ad28d89"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/imu_warmup.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "6ae7e7f6d7ae579fd0d67ba1660cc7b63398b2de9e1192a203ea3dc73859605c"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/imu_warmup.py",
+      "source_sha256": "0f64a47eacadc76372193fc027dd6e6026c645523095efe9ca1ce7a200bb02a8",
+      "sha256": "25aa4573482b1f7ba0774c3d01d4e2e999745eb248fb0ab3794f4ff94b41ea23"
     },
     "algorithm/lite/fist_preset.py": {
-      "method": "cython",
-      "source_sha256": "fa1dedff9783b54dde3c6844d4301273bc2967b251f47176b66574c47e730ee5",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/fist_preset.cp310-win_amd64.pyd",
-          "sha256": "26d8cca9081ba754fbb620e855b45d2969cc069fb62180e0aa9c54ef946cd0ff"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/fist_preset.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "50cc33aa58741cd63c5776e5d125233edba4be1f67b9f25e688e724fd02b9f17"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/fist_preset.py",
+      "source_sha256": "7caf3461a9a5b7c35a578581f0253f03728434ebf667eef738541560855e389d",
+      "sha256": "fa491b67767ab268dcb355ffae3e96306367e826c454d0d92202b009c5685805"
     },
     "algorithm/lite/fist_target.py": {
-      "method": "cython",
-      "source_sha256": "49e07ed8b53b1584df58fd5e20234fe66874a96af84917863c4294fde25586be",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/fist_target.cp310-win_amd64.pyd",
-          "sha256": "6d484c4da1692cb6fd4ebef8e032b288cd8af98c08d1fa1501bf908899fb33dc"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/fist_target.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "b689a56c2dafab82287602e9fc1de5973b00d7a455813bdaafc64fd9ddd77aa8"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/fist_target.py",
+      "source_sha256": "9b3f4dcfbcbec2e7b37a10f5de00f00bf100ba2d15f29e349915346f0bab04bb",
+      "sha256": "51bf02b9ec1ade2475064c65abbea40414f513d7c357051396a35ee75a1fede5"
     },
     "algorithm/lite/gesture_retarget.py": {
-      "method": "cython",
-      "source_sha256": "aec07eb5d4f7edf0cf90575b713d19a53604581dceaaccce8f12183cb539d03e",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/gesture_retarget.cp310-win_amd64.pyd",
-          "sha256": "f7a1475c9fa94dc373e22bd798c794c18e0e37422050cc10d0e3bef75033b721"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/gesture_retarget.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "e6d4d9f0dc3cd9260267ba765c74a95d1fc0594bddf05becee646bbe697df0c0"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/gesture_retarget.py",
+      "source_sha256": "eb82c6583a1c6243bebae7b988d38af5ef7769cec0b3c0d3dfc9ff6e04c94901",
+      "sha256": "8dd8defdc802119f90789b2238eef951ac6ad25a0764346b1d3ac893f589a4f8"
     },
     "algorithm/lite/hinge_contact.py": {
-      "method": "cython",
-      "source_sha256": "8e5043a3433adecd696655339d03e2e29ddfbc9bb548d82f060d955ba686bd0a",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/hinge_contact.cp310-win_amd64.pyd",
-          "sha256": "2d92793ba76af9279d780d13ad92fc94aae93f2b7adbcc07854b6a7839c66e27"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/hinge_contact.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "577d8eab4dc5a0702578f3e8b36058766d79599fb46963ad33baeba9d33fb02e"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/hinge_contact.py",
+      "source_sha256": "7546ee20c96116039cd3e12de03078b8dc4eab62ffcd1115eb862ad4629e3bf0",
+      "sha256": "a4325c7da45b0e6bbc68026354ed4fa4d92035cc2cd88677481c9b62d4770df9"
     },
     "algorithm/lite/pose_progress.py": {
-      "method": "cython",
-      "source_sha256": "e0ff5f341267b87da495b29579947655c84ae4362a1c2c5ad7e7c2942cc92cec",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/pose_progress.cp310-win_amd64.pyd",
-          "sha256": "1387f4f01a92617c8cf7e6ee90d6b60c314301fd1b07281f3cc8b6c989ef3512"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/pose_progress.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "e5981007ecb7cde8fce58ccf194e2e008b918425937536a9f70f907cec00fca5"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/pose_progress.py",
+      "source_sha256": "91bfdce478136eeddc2e7c016371f8b8f5e2d560b253bde15714ee1319d42852",
+      "sha256": "229b7db52157d6ffc6e77409136db9e042690cf63c79039d8e203f47cae19e35"
     },
     "algorithm/lite/root_limits.py": {
-      "method": "cython",
-      "source_sha256": "43fe724339c88c0682d84bf1e5243d807149106510b217dc13b631592f79f7e6",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/root_limits.cp310-win_amd64.pyd",
-          "sha256": "ccff15bbb00b22c3c4416f3f6c7f275c40808c8ca684b8089aaeae1ccb68e67a"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/root_limits.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "5462231a5198598191ba0a597497c9b5dcd2315b0bddc61968fa31fe7eb59f46"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/root_limits.py",
+      "source_sha256": "322f4c6c6cb9438505b3899a398bcd8349e75e80b34788ccd780545681551c4d",
+      "sha256": "9d7f76bfb0258c6e33e126b2ef82afc576fa965f755995e6d36f6d0aa1f2cf13"
     },
     "algorithm/lite/sensor_motion_refit.py": {
-      "method": "cython",
-      "source_sha256": "dd82fbe43caac081103f2f05e5180b0f19ea00150dec60a1705f6a278f5f9c62",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/lite/sensor_motion_refit.cp310-win_amd64.pyd",
-          "sha256": "480c4494c64439043d9a1939a6b2147c517bc571b0c124d78f753a65bd4ad205"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/lite/sensor_motion_refit.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "6ed7830fd26f14d439c370a2f81e309bfe36c22c286c74a4a264e02cdbde69db"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/lite/sensor_motion_refit.py",
+      "source_sha256": "f3c44899bcdb8ac559835082c8aa8a95c252bdd0f9778024fe0129c6b3179de0",
+      "sha256": "bb5304c33e19fe4241beefa5115ce605e3bd1496491d1ea8f4fdacdfefd6e2ea"
     },
     "algorithm/solver.py": {
-      "method": "cython",
-      "source_sha256": "7d7807fad7f5547b65050f6f792d1e044fdbf6fa5de571659827d21a7083397d",
-      "artifacts": {
-        "windows.x86_64": {
-          "artifact": "algorithm/solver.cp310-win_amd64.pyd",
-          "sha256": "e024677e217c0b2bdc0440758da36982c9f6caade328c081f55ff1a2a66bc165"
-        },
-        "linux.x86_64": {
-          "artifact": "algorithm/solver.cpython-310-x86_64-linux-gnu.so",
-          "sha256": "e186d6cbd5f072393a17d32a5c8d49071556f5528fc4161d7e0b2df18ee65f31"
-        }
-      }
+      "method": "pyarmor",
+      "artifact": "algorithm/solver.py",
+      "source_sha256": "2a6b250380632647ea9bc4feef128197d8388cec4036dc09e3d48d01d80f3853",
+      "sha256": "ea7d1904ae768fc4a54bd0db03136b594ba7d59c871b15577162c28e2fc8c94d"
     }
+  },
+  "runtime_sha256": {
+    "pyarmor_runtime_000000/__init__.py": "d9c3614f9f72bafe1db4a83a2e50b99d1dea85aeb85c4a759449019195f0c124",
+    "pyarmor_runtime_000000/linux_aarch64/pyarmor_runtime.so": "2ffe367dd8705a2f8d724a846d5497fcdf808bcf475f99bf23e788a6a9d568a3",
+    "pyarmor_runtime_000000/linux_x86_64/pyarmor_runtime.so": "39d0ceff0854bbe56829a81f0996c66a4cbbb01d97097aee33712a35e33908aa",
+    "pyarmor_runtime_000000/windows_x86_64/pyarmor_runtime.pyd": "d691f9386ac9217aa17f7d65c1154c3990f286180185ea1518f6b8649ac808a1"
   }
 }

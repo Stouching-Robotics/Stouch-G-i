@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 import sys
 
-from gui import APP_VERSION
+from gui import versioned_window_title
 from common.calibration_root import ROOT_METHOD_SIMPLIFIED
 from common.calibration_validation import is_return_open_skipped
 from common.errors import CalibrationCompatibilityError
 from common.i18n import L
+from gui.calibration_bindings import load_calibration_bindings, remembered_calibration
 
 def _sdk_root(start):
     for parent in [start, *start.parents]:
@@ -120,6 +121,29 @@ def _label(path: Path, *, catalog=None) -> str:
     return f"{prefix}{path.name}    [{modified}]"
 
 
+def _calibration_serial(path: Path, catalog) -> str:
+    serial = catalog.read(path).get("usb_serial")
+    return serial.strip() if isinstance(serial, str) else ""
+
+
+def default_calibration_path(
+        paths: list[Path], serial: str | None, catalog,
+        preferred: Path | None = None) -> Path | None:
+    """Prefer a matching device; legacy profiles without an ID remain usable."""
+    device = (serial or "").strip().upper()
+    if not device:
+        return preferred if preferred in paths else next(iter(paths), None)
+    ordered = [preferred, *(path for path in paths if path != preferred)] if preferred in paths else paths
+    generic = None
+    for path in ordered:
+        recorded = _calibration_serial(path, catalog)
+        if recorded.upper() == device:
+            return path
+        if not recorded and generic is None:
+            generic = path
+    return generic
+
+
 def select_calibration_files(
         directory: Path = DEFAULT_CALIBRATION_DIR,
         sides: tuple[str, ...] = ("right",),
@@ -128,7 +152,9 @@ def select_calibration_files(
         refresh_status=None,
         calibrate_button: bool = False,
         connection_notice: str | None = None,
-        allow_pressure_only: bool = False) -> dict[str, Path] | str | None:
+        allow_pressure_only: bool = False,
+        device_serials: dict[str, str] | None = None,
+        binding_path: Path | None = None) -> dict[str, Path] | str | None:
     """Open a blocking startup selector; return None when the user cancels.
 
     ``sides`` lists the hands whose calibration JSON must be picked (the
@@ -142,7 +168,9 @@ def select_calibration_files(
     re-detects USB connection state on demand; when given, a ``Refresh``
     button appears and re-runs it, updating the ✓/✗ indicators, the combo
     enable states, and the Open button live. The optional pressure mode
-    returns "pressure" without selecting any files.
+    returns "pressure" without selecting any files. The caller can update the
+    device serial mapping during refresh; saved bindings can point outside the
+    scan directory.
     """
     normalized = tuple(str(side).lower() for side in sides)
     if not normalized or any(side not in ("left", "right") for side in normalized):
@@ -157,19 +185,38 @@ def select_calibration_files(
         render_sides = normalized
 
     from sdk.calibration import CalibrationProfileCatalog
+    serials = device_serials if device_serials is not None else {}
 
     def scan_options():
         catalog = CalibrationProfileCatalog()
-        if allow_pressure_only and not Path(directory).expanduser().is_dir():
-            return catalog, {side: [] for side in render_sides}
-        options = {
-            side: discover_calibration_files(directory, side, catalog=catalog, usable_only=True)
-            if connection_status.get(side) else []
-            for side in render_sides
-        }
-        return catalog, options
+        can_scan = Path(directory).expanduser().is_dir() or not allow_pressure_only
+        bindings = load_calibration_bindings(binding_path) if binding_path is not None and serials else {}
+        options, defaults = {}, {}
+        for side in render_sides:
+            serial = serials.get(side)
+            paths = []
+            preferred = None
+            if connection_status.get(side):
+                if can_scan:
+                    paths = discover_calibration_files(directory, side, catalog=catalog,
+                                                       usable_only=True)
+                preferred = remembered_calibration(bindings, serial)
+                if preferred is not None:
+                    preferred = preferred.resolve()
+                    if preferred not in paths:
+                        try:
+                            payload = catalog.read(preferred)
+                            if (isinstance(payload, dict)
+                                    and str(payload.get("side") or "right").lower() == side):
+                                catalog.validate(preferred, side)
+                                paths.insert(0, preferred)
+                        except (OSError, ValueError, TypeError, CalibrationCompatibilityError):
+                            pass
+            options[side] = paths
+            defaults[side] = default_calibration_path(paths, serial, catalog, preferred)
+        return catalog, options, defaults
 
-    catalog, options = scan_options()
+    catalog, options, defaults = scan_options()
     missing = [
         side for side in normalized
         if side in options and not options[side]
@@ -187,12 +234,12 @@ def select_calibration_files(
     # Note: QFrame lives in QtWidgets (not QtGui) - a common PySide6 gotcha.
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
-        QPushButton, QVBoxLayout, QWidget)
+        QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
     app = QApplication.instance() or QApplication([])
 
     dialog = QDialog()
-    dialog.setWindowTitle(f"{title} V{APP_VERSION}")
+    dialog.setWindowTitle(versioned_window_title(title))
     # The fields can shrink and their labels wrap, so avoid forcing a wide
     # desktop-only dialog on 1366px laptops or split-screen use.
     dialog.setMinimumWidth(520)
@@ -238,6 +285,26 @@ def select_calibration_files(
 
     combos: dict[str, QComboBox] = {}
     status_labels: dict[str, QLabel] = {}
+
+    def populate_combo(combo, side):
+        paths = options[side]
+        connected_now = bool(connection_status.get(side))
+        combo.clear()
+        placeholder = ""
+        if connected_now:
+            placeholder = (L("请选择标定文件", "Choose a calibration file") if paths
+                           else L("缺少标定文件", "No calibration file"))
+        combo.setPlaceholderText(placeholder)
+        for path in paths:
+            label = _label(path, catalog=catalog)
+            recorded = _calibration_serial(path, catalog)
+            if recorded:
+                label += f"    [{recorded}]"
+            combo.addItem(label, path)
+        default = defaults[side]
+        combo.setCurrentIndex(paths.index(default) if default is not None else -1)
+        combo.setEnabled(connected_now and bool(paths))
+
     for side in render_sides:
         is_connected = bool(connection_status.get(side, False))
         side_name = "Left" if side == "left" else "Right"
@@ -246,13 +313,7 @@ def select_calibration_files(
         name_label = QLabel(f"{side_name} JSON")
         name_label.setMinimumWidth(120)
         combo = QComboBox()
-        if is_connected and not options[side]:
-            combo.setPlaceholderText(L("缺少标定文件", "No calibration file"))
-        for path in options[side]:
-            combo.addItem(_label(path, catalog=catalog), path)
-        if options[side]:
-            combo.setCurrentIndex(0)
-        combo.setEnabled(is_connected and bool(options[side]))
+        populate_combo(combo, side)
         combos[side] = combo
         row.addWidget(name_label)
         row.addWidget(combo, 1)
@@ -270,6 +331,16 @@ def select_calibration_files(
     if connected is not None and callable(refresh_status):
         refresh_button = QPushButton("↻ Refresh")
         buttons.addWidget(refresh_button)
+    if calibrate_button or allow_pressure_only:
+        replay_button = QPushButton(L("录制回放", "Recording playback"))
+        replay_button.setObjectName("openRecordingReplay")
+
+        def open_replay():
+            from gui.replay_launcher import show_player
+            show_player(dialog)
+
+        replay_button.clicked.connect(open_replay)
+        buttons.addWidget(replay_button)
     buttons.addStretch(1)
     calibrate_btn: QPushButton | None = None
     if calibrate_button:
@@ -299,30 +370,23 @@ def select_calibration_files(
         open_button.setText(
             L("打开压力窗口", "Open Pressure Viewer") if pressure else "Open Live Viewer")
         open_button.setEnabled(pressure or (bool(collect_sides) and all(
-            combos[side].count() for side in collect_sides)))
+            combos[side].currentIndex() >= 0 for side in collect_sides)))
 
     def do_refresh() -> None:
-        nonlocal connection_status, collect_sides
+        nonlocal connection_status, collect_sides, catalog, options, defaults
         if not callable(refresh_status):
             return
         fresh = refresh_status()
         connection_status = {
             str(side).lower(): bool(status) for side, status in fresh.items()
         }
-        catalog, options = scan_options()
+        catalog, options, defaults = scan_options()
         for side in render_sides:
             is_connected = bool(connection_status.get(side, False))
             paths = options[side]
             combo = combos[side]
             combo.blockSignals(True)
-            combo.clear()
-            combo.setPlaceholderText(
-                L("缺少标定文件", "No calibration file") if is_connected and not paths else "")
-            for path in paths:
-                combo.addItem(_label(path, catalog=catalog), path)
-            if paths:
-                combo.setCurrentIndex(0)
-            combo.setEnabled(is_connected and bool(paths))
+            populate_combo(combo, side)
             combo.blockSignals(False)
             if connected is not None:
                 status = status_labels[side]
@@ -350,6 +414,21 @@ def select_calibration_files(
             if pick is not None:
                 collected[side] = Path(pick)
         if collected and len(collected) == len(collect_sides):
+            mismatches = []
+            for side, path in collected.items():
+                serial = serials.get(side)
+                recorded = _calibration_serial(path, catalog)
+                if serial and recorded and serial.strip().upper() != recorded.upper():
+                    mismatches.append(f"{path.name}: {recorded} → {serial}")
+            if mismatches:
+                buttons = QMessageBox.StandardButton
+                answer = QMessageBox.question(
+                    dialog, L("标定设备不匹配", "Calibration device mismatch"),
+                    L("以下标定来自其他手套。确认本次仍要使用？",
+                      "These calibrations were recorded with other gloves. Use them this time?")
+                    + "\n\n" + "\n".join(mismatches), buttons.Yes | buttons.No, buttons.No)
+                if answer != buttons.Yes:
+                    return
             result = collected
             dialog.accept()
 
@@ -363,6 +442,8 @@ def select_calibration_files(
 
     if pressure_toggle is not None:
         pressure_toggle.toggled.connect(update_actions)
+    for combo in combos.values():
+        combo.currentIndexChanged.connect(update_actions)
     if refresh_button is not None:
         refresh_button.clicked.connect(do_refresh)
     if calibrate_btn is not None:
@@ -372,4 +453,7 @@ def select_calibration_files(
 
     update_actions()
     dialog.exec()
+    replay = getattr(dialog, "_recording_replay", None)
+    if replay is not None:
+        replay.close()
     return result

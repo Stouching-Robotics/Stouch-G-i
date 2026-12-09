@@ -17,8 +17,11 @@ Example::
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
+from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import sys
 
 import cv2
@@ -51,10 +54,11 @@ from gui.live_3d_bimanual import (  # noqa: E402
     remap_hand_root_motion,
     stabilize_bimanual_palm_bases,
 )
+from glove_io.session import recording_part_groups  # noqa: E402
 from gui.rendering.tactile_overlay import (  # noqa: E402
-    draw_bimanual_tactile_overlay,
+    draw_bimanual_tactile_overlay, tactile_card_rects,
 )
-from glove_io.session import load_session_metadata  # noqa: E402
+from glove_io.session import SESSION_FILENAME, load_session_metadata  # noqa: E402
 
 N_HANDS, N_KPTS = 2, 21
 W, H = 1280, 720
@@ -64,6 +68,13 @@ _SM = "observation.keypoints.hand_3d_smoothed"
 _TACTILE_COLUMNS = {
     "left": "observation.tactile.left_glove",
     "right": "observation.tactile.right_glove",
+}
+_IMU_COLUMNS = {
+    "left": "observation.imu.left.quaternion",
+    "right": "observation.imu.right.quaternion",
+}
+_RAW_TACTILE_COLUMNS = {
+    side: f"observation.tactile.{side}_glove_raw" for side in ("left", "right")
 }
 
 # MANO 21-keypoint bone connections + groups: 0 thumb 1 index 2 middle 3 ring 4 pinky 5 metacarpal
@@ -88,7 +99,10 @@ FINGER_NAMES = ["thumb", "index", "middle", "ring", "pinky"]
 
 
 def load(path, smooth) -> tuple[np.ndarray, list[str], list[str]]:
-    df = pl.read_parquet(path)
+    return _load_keypoints(_read_recording_table(Path(path)), smooth)
+
+
+def _load_keypoints(df: pl.DataFrame, smooth: bool):
     col = _SM if smooth and _SM in df.columns else _COL
     arr = np.asarray(df[col].to_list(), np.float32).reshape(-1, N_HANDS, N_KPTS, 3)
     order = None
@@ -104,7 +118,10 @@ def load(path, smooth) -> tuple[np.ndarray, list[str], list[str]]:
 
 def load_tactile(path) -> dict[str, np.ndarray | None]:
     """Load processed 16x16 tactile frames in recording frame order."""
-    df = pl.read_parquet(path)
+    return _load_tactile(_read_recording_table(Path(path)))
+
+
+def _load_tactile(df: pl.DataFrame) -> dict[str, np.ndarray | None]:
     order = None
     if "frame_index" in df.columns:
         order = np.argsort(df["frame_index"].to_numpy(), kind="stable")
@@ -119,24 +136,43 @@ def load_tactile(path) -> dict[str, np.ndarray | None]:
     return result
 
 
+def _valid_palms(poses: np.ndarray) -> np.ndarray:
+    """Reject missing or collapsed palm axes before using a frame for alignment."""
+    forward = poses[..., [5, 9, 13, 17], :].mean(axis=-2) - poses[..., 0, :]
+    across = poses[..., 5, :] - poses[..., 17, :]
+    length = np.linalg.norm(forward, axis=-1)
+    width_times_length = np.linalg.norm(np.cross(forward, across), axis=-1)
+    return (np.isfinite(poses).all(axis=(-2, -1)) & (length > 1e-9)
+            & (width_times_length > length * 1e-9))
+
+
 def prepare_bimanual_replay(
         frames: np.ndarray,
         metadata: dict,
         separation_m: float = 0.30) -> tuple[np.ndarray, np.ndarray | None]:
     """Apply the live bimanual display transform without touching source data."""
     source = np.asarray(frames, dtype=np.float32).reshape(-1, 2, 21, 3)
-    display = metadata.get("display") if isinstance(metadata, dict) else None
-    display = display if isinstance(display, dict) else {}
+    metadata = metadata if isinstance(metadata, dict) else {}
     initial = np.full((2, 21, 3), np.nan, np.float32)
+    valid = _valid_palms(source)
     for slot in range(2):
-        complete = source[np.isfinite(source[:, slot]).all(axis=(1, 2)), slot]
+        complete = source[valid[:, slot], slot]
         if len(complete):
             initial[slot] = complete[0]
+    place, targets = _bimanual_replay_layout(initial, metadata, separation_m)
+    if place is None:
+        return source.copy(), targets
+    return np.asarray([place(frame) for frame in source], dtype=np.float32), targets
+
+
+def _bimanual_replay_layout(initial, metadata, separation_m):
+    display = metadata.get("display")
+    display = display if isinstance(display, dict) else {}
 
     saved_targets = display.get("palm_target_bases")
     if saved_targets is None:
         if not np.isfinite(initial).all():
-            return source.copy(), None
+            return None, None
         initial = initial.copy()
         initial[0] = apply_hand_display_rotation(
             initial[0], align_left_to_right_reference(initial[0], initial[1]))
@@ -165,21 +201,20 @@ def prepare_bimanual_replay(
         display.get("right_root_rotvec_sign", [1.0, 1.0, 1.0]),
         dtype=float).reshape(3)
 
-    shown_frames = []
-    for frame in source:
+    def place(frame):
+        valid = _valid_palms(frame)
         if fixed_rotations is None:
             # Dynamic palm stabilization is a both-hands operation; a frame
             # with a NaN slot (single-hand) is left in its raw pose.
-            if np.isfinite(frame).all():
+            if valid.all():
                 stable = stabilize_bimanual_palm_bases(frame, targets)
                 frame_anchor_axis = None
             else:
-                shown_frames.append(frame.copy())
-                continue
+                return frame.copy()
         else:
             stable = frame.copy()
             for slot, rotation in enumerate(fixed_rotations):
-                if rotation is not None and np.isfinite(stable[slot]).all():
+                if rotation is not None and valid[slot]:
                     stable[slot] = apply_hand_display_rotation(
                         stable[slot], rotation)
             # Both hands get the per-frame root-rotation remap, matching the
@@ -190,14 +225,25 @@ def prepare_bimanual_replay(
             # hand transformed even when the other slot is NaN.
             for slot, signs in enumerate(
                     (left_root_rotvec_sign, right_root_rotvec_sign)):
-                if np.isfinite(stable[slot]).all():
+                if valid[slot]:
                     stable[slot] = remap_hand_root_motion(
                         stable[slot], targets[slot], signs)
             frame_anchor_axis = anchor_axis
-        shown_frames.append(place_hands_at_wrist_anchors(
+        return place_hands_at_wrist_anchors(
             stable, separation_m=separation_m,
-            anchor_axis=frame_anchor_axis))
-    return np.asarray(shown_frames, dtype=np.float32), targets
+            anchor_axis=frame_anchor_axis)
+
+    return place, targets
+
+
+def _replay_grid_basis(targets):
+    if targets is None:
+        return None
+    grid_x = -targets[1, :, 0]
+    grid_y = targets[1, :, 1]
+    grid_z = np.cross(grid_x, grid_y)
+    grid_z /= max(float(np.linalg.norm(grid_z)), 1e-9)
+    return np.stack([grid_x, grid_y, grid_z], axis=1)
 
 
 class Camera:
@@ -334,10 +380,503 @@ def render_frame(
     return img
 
 
+_NUMBERED_CHUNK = re.compile(r"chunk-(\d+)\.parquet", re.IGNORECASE)
+_LABEL_COLUMNS = ("observation.keypoints.hand_0_label", "observation.keypoints.hand_1_label")
+_PRESENT_COLUMNS = ("observation.keypoints.hand_0_present", "observation.keypoints.hand_1_present")
+_PAGE_FRAMES = 240
+
+
+def playback_metadata(source: Path) -> dict:
+    """Read the sidecar for a session folder or one of its recordings."""
+    source = Path(source)
+    folder_selected = source.is_dir()
+    try:
+        metadata = load_session_metadata(source / SESSION_FILENAME if folder_selected else source)
+    except (OSError, RuntimeError, UnicodeError):
+        return {}
+    if folder_selected or not metadata:
+        return metadata
+    declared = metadata.get("parquet_file")
+    if isinstance(declared, str) and source.name == declared:
+        return metadata
+    declared_chunk = isinstance(declared, str) and _NUMBERED_CHUNK.fullmatch(declared)
+    if _NUMBERED_CHUNK.fullmatch(source.name) and (declared is None or declared_chunk):
+        return metadata
+    # Older sidecars may omit the filename. A lone Parquet is unambiguous.
+    if declared is None:
+        try:
+            siblings = (path for path in source.parent.iterdir()
+                        if path.is_file() and path.suffix.lower() == ".parquet")
+            if all(path == source for path in siblings):
+                return metadata
+        except OSError:
+            pass
+    return {}
+
+
+def _staged_parts(path: Path) -> list[Path]:
+    groups = recording_part_groups(path)
+    # Multiple writers could share one target before session paths were claimed.
+    return groups[0] if len(groups) == 1 else []
+
+
+def _recording_sources(source: Path) -> tuple[list[Path], dict]:
+    if source.suffix.lower() == ".parquet" and (source.is_file() or _staged_parts(source)):
+        return [source], playback_metadata(source)
+    if source.is_dir():
+        folder = source
+    elif source.is_file() and source.name == SESSION_FILENAME:
+        folder = source.parent
+    else:
+        raise ValueError(f"Select a Parquet recording, {SESSION_FILENAME}, or session folder: {source}")
+
+    metadata = playback_metadata(folder)
+    declared = metadata.get("parquet_file")
+    parquet = sorted(path for path in folder.iterdir()
+                     if path.is_file() and path.suffix.lower() == ".parquet")
+    if declared is not None:
+        named = next((path for path in parquet if path.name == declared), None)
+        if named is None:
+            if isinstance(declared, str) and Path(declared).name == declared:
+                unpublished = folder / declared
+                if unpublished.suffix.lower() == ".parquet" and _staged_parts(unpublished):
+                    return [unpublished], metadata
+            raise ValueError(f"Session recording is missing: {declared}")
+        if not _NUMBERED_CHUNK.fullmatch(named.name):
+            return [named], metadata
+    chunks = [(int(match[1]), path) for path in parquet
+              if (match := _NUMBERED_CHUNK.fullmatch(path.name))]
+    if chunks:
+        return [path for _, path in sorted(chunks)], metadata
+    if len(parquet) == 1:
+        return parquet, metadata
+    raise ValueError(f"Select a Parquet file in this folder: {folder}")
+
+
+def _frame_array(value, shape):
+    """Decode a row, retaining valid hands when another nested hand is null."""
+    if value is None:
+        return None
+    try:
+        return np.asarray(value, dtype=np.float32).reshape(shape).copy()
+    except (TypeError, ValueError):
+        pass
+    if len(shape) < 2:
+        return None
+    try:
+        if len(value) != shape[0]:
+            return None
+    except TypeError:
+        return None
+    result = np.full(shape, np.nan, dtype=np.float32)
+    for slot, part in enumerate(value):
+        if part is None:
+            continue
+        try:
+            result[slot] = np.asarray(part, dtype=np.float32).reshape(shape[1:])
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _array_column(series, shape):
+    values = (series.to_numpy() if isinstance(series.dtype, pl.Array)
+              else series.to_list())
+    try:
+        return np.asarray(values, dtype=np.float32).reshape(len(series), *shape)
+    except (TypeError, ValueError):
+        output = np.full((len(series), *shape), np.nan, dtype=np.float32)
+        for index, value in enumerate(series.to_list()):
+            decoded = _frame_array(value, shape)
+            if decoded is not None:
+                output[index] = decoded
+        return output
+
+
+@dataclass
+class _ReplayChunk:
+    _rows: pl.LazyFrame
+    columns: set[str]
+    count: int
+    timestamps: np.ndarray | None
+    path: Path
+    frame_bounds: tuple[int, int] | None = None
+    published: tuple[Path, int] | None = None
+
+    @property
+    def rows(self) -> pl.LazyFrame:
+        # A save in another window can consolidate and remove an open batch.
+        if self.published is not None and not self.path.is_file():
+            path, offset = self.published
+            return pl.scan_parquet(path, glob=False, hive_partitioning=False).slice(
+                offset, self.count)
+        return self._rows
+
+    @classmethod
+    def open(cls, path: Path):
+        # Read only scalar index columns at open. Pose/tactile pages are
+        # projected and read on demand, even in a long single-file take.
+        rows = pl.scan_parquet(path, glob=False, hive_partitioning=False)
+        columns = set(rows.collect_schema().names())
+        if _COL not in columns and _SM not in columns:
+            raise ValueError(f"No recorded hand keypoints in {path.name}")
+        fields = [name for name in ("frame_index", "timestamp") if name in columns]
+        if not fields:
+            return cls(rows, columns, rows.select(pl.len()).collect().item(), None, path)
+        index = rows.select(fields).collect()
+        if "frame_index" in fields and not index["frame_index"].is_sorted():
+            index = index.sort("frame_index", maintain_order=True)
+            rows = rows.sort("frame_index", maintain_order=True)
+        timestamps = index["timestamp"].cast(pl.Float64).to_numpy() if "timestamp" in fields else None
+        bounds = None
+        if "frame_index" in fields and index.height:
+            frames = index["frame_index"]
+            if frames.dtype.is_integer() and not frames.null_count():
+                if (frames.diff().drop_nulls() == 1).all():
+                    bounds = int(frames[0]), int(frames[-1])
+        # Cap reads to the rows indexed at open, even if another process saves later.
+        return cls(rows.slice(0, index.height), columns, index.height, timestamps, path, bounds)
+
+    def keypoint_column(self, smooth: bool) -> str:
+        return _SM if _COL not in self.columns or (smooth and _SM in self.columns) else _COL
+
+    def first_pose(self, slot: int, smooth: bool) -> np.ndarray | None:
+        column = self.keypoint_column(smooth)
+        flag = _PRESENT_COLUMNS[slot]
+        rows = self.rows
+        if flag in self.columns:
+            rows = rows.filter(pl.col(flag))
+        keys = rows.filter(pl.col(column).is_not_null()).select(column)
+        for start in range(0, self.count, _PAGE_FRAMES):
+            page = keys.slice(start, _PAGE_FRAMES).collect()
+            if page.is_empty():
+                break
+            poses = _array_column(page[column], (N_HANDS, N_KPTS, 3))[:, slot]
+            complete = np.flatnonzero(_valid_palms(poses))
+            if complete.size:
+                return poses[complete[0]].copy()
+        return None
+
+
+def _open_recording_chunks(path: Path, parts: list[Path], metadata: dict) -> list[_ReplayChunk]:
+    prefix = _ReplayChunk.open(path) if path.is_file() else None
+    if not parts and prefix is None:
+        # Preserve the normal read error when the selected recording disappears.
+        return [_ReplayChunk.open(path)]
+    chunks = [prefix] if prefix is not None and prefix.count else []
+    if not parts:
+        return chunks
+    if chunks:
+        if prefix.frame_bounds is None:
+            return chunks
+        recorded = metadata.get("recording")
+        if (metadata.get("parquet_file") == path.name and isinstance(recorded, dict)
+                and recorded.get("frame_count") == prefix.count):
+            return chunks
+        first_index, last_index = prefix.frame_bounds
+    else:
+        first_index, last_index = 0, -1
+    for part in parts:
+        try:
+            batch = _ReplayChunk.open(part)
+        except (OSError, ValueError, pl.exceptions.PolarsError):
+            if not part.is_file() and path.is_file():
+                published = _ReplayChunk.open(path)
+                if published.count > (prefix.count if prefix is not None else 0):
+                    return [published]
+            break
+        if batch.frame_bounds is None or (chunks and batch.columns != chunks[0].columns):
+            break
+        start, end = batch.frame_bounds
+        if end <= last_index:
+            # The merge may have reached the public file before cleanup ran.
+            continue
+        if start != last_index + 1:
+            break
+        batch.published = path, start - first_index
+        chunks.append(batch)
+        last_index = end
+    return chunks
+
+
+def _read_recording_table(path: Path) -> pl.DataFrame:
+    parts = _staged_parts(path)
+    if not parts:
+        return pl.read_parquet(path)
+    chunks = _open_recording_chunks(path, parts, playback_metadata(path))
+    if not chunks:
+        raise ValueError("Recording contains no keypoint frames")
+    return pl.concat([chunk.rows.collect() for chunk in chunks])
+
+
+@dataclass(frozen=True)
+class ReplayViewportFrame:
+    """One untransformed recorded frame, with left/right in slots 0/1.
+
+    Logical IMU quaternions are XYZW in sensor order.  They are supplied as
+    recorded, not as reconstructed meshes; calibration provenance and solver
+    settings must be checked before using them to reproduce a MANO surface.
+    """
+    index: int
+    timestamp_s: float
+    joints_m: np.ndarray
+    smoothed_joints_m: np.ndarray | None
+    present: tuple[bool, bool]
+    valid: tuple[bool, bool]
+    labels: tuple[str, str]
+    pressure: dict[str, np.ndarray | None]
+    pressure_raw: dict[str, np.ndarray | None]
+    imu_xyzw: dict[str, np.ndarray | None]
+    mesh_vertices_m: dict[str, np.ndarray | None]
+    stage2: tuple[bool, bool] | None
+    propagated: tuple[bool, bool] | None
+
+
+def _timeline(chunks: list[_ReplayChunk], fps: float) -> np.ndarray:
+    parts = []
+    last_raw = None
+    for chunk in chunks:
+        stamps = chunk.timestamps
+        valid = (stamps is not None and np.isfinite(stamps).all()
+                 and (len(stamps) == 1
+                      or (stamps[-1] > stamps[0] and (np.diff(stamps) >= 0).all())))
+        start = parts[-1][-1] + 1.0 / fps if parts else 0.0
+        if valid:
+            if last_raw is not None and stamps[0] > last_raw:
+                start = parts[-1][-1] + float(stamps[0] - last_raw)
+            parts.append(stamps - stamps[0] + start)
+            last_raw = stamps[-1]
+        else:
+            parts.append(start + np.arange(chunk.count, dtype=float) / fps)
+            last_raw = None
+    return np.concatenate(parts)
+
+
+class ReplayRecording:
+    """Seekable recording over Parquet, sharing the MP4 renderer and pose layout."""
+
+    def __init__(self, source: Path | str):
+        self.source = Path(source).expanduser().resolve()
+        sources, metadata = _recording_sources(self.source)
+        self.metadata = metadata
+        self._chunks = [chunk for path in sources
+                        for chunk in _open_recording_chunks(path, _staged_parts(path), metadata)
+                        if chunk.count]
+        if not self._chunks:
+            raise ValueError("Recording contains no keypoint frames")
+        self._starts = [0, *np.cumsum([chunk.count for chunk in self._chunks], dtype=int)]
+        try:
+            fps = float(metadata.get("sample_fps", 30.0))
+        except (TypeError, ValueError):
+            fps = 30.0
+        self.timestamps = _timeline(self._chunks, fps if np.isfinite(fps) and fps > 0 else 30.0)
+        self.duration_s = float(self.timestamps[-1])
+        display = metadata.get("display")
+        display = display if isinstance(display, dict) else {}
+        self._smooth = display.get("recorded_source") in ("smooth", "smoothed")
+        initial = np.full((N_HANDS, N_KPTS, 3), np.nan, np.float32)
+        for slot, side in enumerate(("left", "right")):
+            sides = metadata.get("sides")
+            if isinstance(sides, list) and sides and side not in sides:
+                continue
+            for chunk in self._chunks:
+                pose = chunk.first_pose(slot, self._smooth)
+                if pose is not None:
+                    initial[slot] = pose
+                    break
+        self._place = None
+        targets = None
+        if display or np.isfinite(initial).all():
+            self._place, targets = _bimanual_replay_layout(
+                initial, metadata, float(display.get("separation_m", 0.30)))
+        fitted = self._place(initial) if self._place is not None else initial
+        self._grid_basis = _replay_grid_basis(targets)
+        view = metadata.get("view")
+        view = view if isinstance(view, dict) else {}
+        dist = float(view["dist"]) if view.get("dist") is not None else _fit_dist(fitted)
+        self.initial_view = {"yaw": float(view.get("yaw", 180.0)),
+                             "elev": float(view.get("elev", 25.0)), "dist": dist,
+                             "roll": float(view.get("roll", 0.0)),
+                             "pan_px": list(view.get("pan_px", (0.0, 0.0)))}
+        self._camera = Camera(self.initial_view["yaw"], self.initial_view["elev"], dist,
+                              roll_deg=self.initial_view["roll"], pan_px=self.initial_view["pan_px"])
+        self._grid_r = max(0.1, dist * 0.5)
+        self._page_id = None
+        self._page = None
+        self._viewport_page_id = None
+        self._viewport_page = None
+        self._recorded_meshes = None
+
+    @property
+    def frame_count(self) -> int:
+        return len(self.timestamps)
+
+    def frame_at(self, elapsed_s: float) -> int:
+        if elapsed_s <= 0.0:
+            return 0
+        return max(0, int(self.timestamps.searchsorted(elapsed_s, side="right")) - 1)
+
+    def viewport_frame(self, index: int) -> ReplayViewportFrame:
+        """Read raw joints and reconstruct verified meshes on the caller's thread.
+
+        Intended to run on the playback worker. Missing IMUs/calibration or a
+        failed consistency check yield no mesh; the recorded joints remain the
+        authoritative fallback.
+        """
+        return self._read_viewport_frame(index, display=False)
+
+    def display_frame(self, index: int) -> ReplayViewportFrame:
+        """Select the recording's display source and verify meshes against it.
+
+        Run on the playback worker. ``viewport_frame`` remains available for
+        callers that require the original raw joint data.
+        """
+        return self._read_viewport_frame(index, display=True)
+
+    def _read_viewport_frame(self, index: int, *, display: bool) -> ReplayViewportFrame:
+        if not 0 <= index < self.frame_count:
+            raise IndexError(index)
+        chunk_id = bisect_right(self._starts, index) - 1
+        chunk = self._chunks[chunk_id]
+        row = index - self._starts[chunk_id]
+        page_start = (row // _PAGE_FRAMES) * _PAGE_FRAMES
+        if self._viewport_page_id != (chunk_id, page_start):
+            column = chunk.keypoint_column(False)
+            requested = {column, _SM, *_LABEL_COLUMNS, *_PRESENT_COLUMNS,
+                         "observation.keypoints.stage2", "observation.keypoints.propagated",
+                         *_TACTILE_COLUMNS.values(), *_RAW_TACTILE_COLUMNS.values(),
+                         *_IMU_COLUMNS.values(), "observation.imu.quaternion"}
+            fields = [name for name in requested if name in chunk.columns]
+            data = chunk.rows.select(fields).slice(page_start, _PAGE_FRAMES).collect()
+            self._viewport_page = (column, data)
+            self._viewport_page_id = chunk_id, page_start
+        column, data = self._viewport_page
+        item = int(row - page_start)
+
+        def vector(name, shape, *, allow_nonfinite=False):
+            if name not in data.columns:
+                return None
+            value = data[name][item]
+            if value is None:
+                return None
+            value = _frame_array(value, shape)
+            if value is None:
+                return None
+            return value if allow_nonfinite or np.isfinite(value).any() else None
+
+        joints = vector(column, (2, 21, 3))
+        if joints is None:
+            joints = np.full((2, 21, 3), np.nan, np.float32)
+        smooth = vector(_SM, (2, 21, 3), allow_nonfinite=True)
+        if display and self._smooth and _SM in data.columns:
+            joints = smooth if smooth is not None else np.full((2, 21, 3), np.nan, np.float32)
+        inferred = _valid_palms(joints)
+        present = tuple(bool(data[name][item]) if name in data.columns
+                        else bool(inferred[slot])
+                        for slot, name in enumerate(_PRESENT_COLUMNS))
+        valid = tuple(bool(present[slot] and inferred[slot]) for slot in range(2))
+        labels = tuple(str(data[name][item] or "") if name in data.columns else ""
+                       for name in _LABEL_COLUMNS)
+        pressure = {side: vector(name, (16, 16)) for side, name in _TACTILE_COLUMNS.items()}
+        pressure_raw = {side: vector(name, (16, 16)) for side, name in _RAW_TACTILE_COLUMNS.items()}
+        imu = {}
+        for side, name in _IMU_COLUMNS.items():
+            if side == "right" and name not in data.columns:
+                name = "observation.imu.quaternion"
+            imu[side] = vector(name, (16, 4))
+
+        def flags(name):
+            if name not in data.columns or data[name][item] is None:
+                return None
+            values = data[name][item]
+            if isinstance(values, pl.Series) and values.dtype == pl.Boolean and len(values) == 2:
+                return tuple(bool(value) for value in values)
+            return None
+
+        meshes = {"left": None, "right": None}
+        if any(valid[slot] and imu[side] is not None
+               for slot, side in enumerate(("left", "right"))):
+            if self._recorded_meshes is None:
+                from gui.rendering.replay_mesh import RecordedMeshes
+                self._recorded_meshes = RecordedMeshes(self.source, self.metadata)
+            for slot, side in enumerate(("left", "right")):
+                if valid[slot] and imu[side] is not None:
+                    meshes[side] = self._recorded_meshes.for_hand(side, imu[side], joints[slot])
+        return ReplayViewportFrame(index, float(self.timestamps[index]), joints, smooth,
+                                   present, valid, labels, pressure, pressure_raw, imu, meshes,
+                                   flags("observation.keypoints.stage2"),
+                                   flags("observation.keypoints.propagated"))
+
+    def render(self, index: int) -> np.ndarray:
+        return self.render_player_frame(index, False)[0]
+
+    def render_player_frame(self, index: int, pressure: bool):
+        if not 0 <= index < self.frame_count:
+            raise IndexError(index)
+        chunk_id = bisect_right(self._starts, index) - 1
+        chunk = self._chunks[chunk_id]
+        row = index - self._starts[chunk_id]
+        page_start = (row // _PAGE_FRAMES) * _PAGE_FRAMES
+        if self._page_id != (chunk_id, page_start, pressure):
+            column = chunk.keypoint_column(self._smooth)
+            optional = (*_LABEL_COLUMNS, *_TACTILE_COLUMNS.values()) if pressure else _LABEL_COLUMNS
+            data = chunk.rows.select(
+                column, *(name for name in optional if name in chunk.columns)
+            ).slice(page_start, _PAGE_FRAMES).collect()
+            self._page = (
+                _array_column(data[column], (N_HANDS, N_KPTS, 3)),
+                [data[name].to_list() if name in data else [""] * data.height
+                 for name in _LABEL_COLUMNS],
+                {side: _array_column(data[name], (16, 16)) if name in data else None
+                 for side, name in _TACTILE_COLUMNS.items()},
+            )
+            self._page_id = chunk_id, page_start, pressure
+        kpts, labels, tactile = self._page
+        item = row - page_start
+        frame = kpts[item]
+        collapsed = np.isfinite(frame).all(axis=(1, 2)) & ~_valid_palms(frame)
+        if collapsed.any():
+            frame = frame.copy()
+            frame[collapsed] = np.nan
+        if self._place is not None:
+            frame = self._place(frame)
+        image = render_frame(
+            frame, labels[0][item], labels[1][item], index, self.frame_count,
+            self._camera, "", self._grid_r, self._grid_basis,
+        )
+        return image, {side: values[item] if values is not None else None
+                       for side, values in tactile.items()} if pressure else None
+
+
+def render_player_pressure(tactile_frames: dict | None) -> np.ndarray | None:
+    """Draw the existing pressure cards on their own surface beside the hands."""
+    cards = []
+    scale = 0.30
+    if tactile_frames is not None:
+        for side, frame in tactile_frames.items():
+            canvas = np.full((380, 540, 3), (24, 16, 12), dtype=np.uint8)
+            frames = {side: frame}
+            rect = tactile_card_rects(canvas.shape, frames, scale=scale).get(side)
+            if rect is None:
+                continue
+            draw_bimanual_tactile_overlay(canvas, frames, scale=scale)
+            x0, y0, x1, y1 = rect
+            cards.append(canvas[y0:y1, x0:x1])
+    if not cards:
+        return None
+    if len(cards) == 1:
+        return cards[0].copy()
+    gap = np.full((8, cards[0].shape[1], 3), (24, 16, 12), dtype=np.uint8)
+    return np.concatenate((cards[0], gap, cards[1]))
+
+
 def main(argv=None, required_hands: tuple[str, ...] = (),
-         layout_separation: float = 0.0):
+         layout_separation: float = 0.0, *, report=None):
     ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 exit_on_error=report is None)
+    if report is None:
+        report = print
     ap.add_argument("input", help="Input Parquet path")
     ap.add_argument("--view", default=None, choices=("rotating", "static"),
                     help="Default: static with session.json, otherwise rotating")
@@ -363,17 +902,23 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
                     help="Set tactile samples below this value to zero")
     ap.add_argument("--tactile-scale", type=float, default=0.6,
                     help="Tactile-panel scale; default matches bimanual live")
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except argparse.ArgumentError as exc:
+        raise SystemExit(str(exc)) from exc
 
-    if not os.path.isfile(args.input):
+    source = Path(args.input)
+    if not source.is_file() and not _staged_parts(source):
         raise SystemExit(f"Error: file does not exist: {args.input}")
 
-    metadata = load_session_metadata(args.input)
-    kpts, lab0, lab1 = load(args.input, args.smooth)
+    metadata = playback_metadata(source)
+    table = _read_recording_table(source)
+    kpts, lab0, lab1 = _load_keypoints(table, args.smooth)
     if not len(kpts):
         raise SystemExit("Error: recording contains no keypoint frames")
     tactile = ({"left": None, "right": None}
-               if args.no_tactile else load_tactile(args.input))
+               if args.no_tactile else _load_tactile(table))
+    del table
     present = {
         "left": bool(np.any(np.all(np.isfinite(kpts[:, 0]), axis=-1))),
         "right": bool(np.any(np.all(np.isfinite(kpts[:, 1]), axis=-1))),
@@ -402,17 +947,13 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
         kpts, targets = prepare_bimanual_replay(
             kpts, metadata, separation_m=separation_m)
         if targets is not None:
-            grid_x = -targets[1, :, 0]
-            grid_y = targets[1, :, 1]
-            grid_z = np.cross(grid_x, grid_y)
-            grid_z /= max(float(np.linalg.norm(grid_z)), 1e-9)
-            grid_basis = np.stack([grid_x, grid_y, grid_z], axis=1)
+            grid_basis = _replay_grid_basis(targets)
             if display_meta.get("palm_target_bases") is None:
-                print("[Info] Inferred palm bases from the first complete pose for each hand")
+                report("[Info] Inferred palm bases from the first complete pose for each hand")
             motion_mode = ("per-frame palm stabilization"
                            if display_meta.get("stabilize_palm_bases", True)
                            else "fixed startup alignment with root motion preserved")
-            print(
+            report(
                 f"Bimanual layout: {separation_m * 100:.1f} cm wrist separation; "
                 f"{motion_mode}")
 
@@ -433,7 +974,7 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
         int(np.count_nonzero(np.nan_to_num(values)))
         for values in tactile.values() if values is not None)
     if not args.no_tactile and tactile_valid_frames:
-        print(
+        report(
             f"Tactile replay: {tactile_valid_frames} valid hand-frames, "
             f"{tactile_nonzero} non-zero samples")
     stem = os.path.splitext(os.path.basename(args.input))[0]
@@ -454,8 +995,8 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
             else _fit_dist(kpts))
     fixed_dist = args.dist is not None or metadata_dist is not None
     grid_r = max(0.1, dist * 0.5) if fixed_dist else None
-    print(f"Loaded {n} frames; camera distance {dist:.3f} m"
-          + (" (fixed)" if fixed_dist else " (auto-fit)"))
+    report(f"Loaded {n} frames; camera distance {dist:.3f} m"
+           + (" (fixed)" if fixed_dist else " (auto-fit)"))
 
     def cam_at(i):
         if view_mode == "static":
@@ -485,7 +1026,7 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
                            args.tactile_scale)
         png = str(Path(args.input).resolve().parent / f"preview_frame{args.frame}.png")
         cv2.imwrite(png, img)
-        print(f"Preview frame: {png}")
+        report(f"Preview frame: {png}")
         return
 
     out = args.out or str(Path(args.input).resolve().parent / "preview.mp4")
@@ -502,7 +1043,7 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
                                   args.tactile_scale))
     finally:
         vw.release()
-    print(f"Video: {out} ({n} frames at {fps_value:g} fps)")
+    report(f"Video: {out} ({n} frames at {fps_value:g} fps)")
 
 
 if __name__ == "__main__":

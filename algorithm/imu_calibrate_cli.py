@@ -21,10 +21,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from common.paths import SDK_ROOT
+from common.paths import APP_ROOT
 
-_PROJECT_ROOT = SDK_ROOT
-if str(_PROJECT_ROOT) not in sys.path:
+_PROJECT_ROOT = APP_ROOT
+if not getattr(sys, "frozen", False) and str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import numpy as np
@@ -36,7 +36,7 @@ from glove_io.device_registry import (
     load_device_registry,
     resolve_glove,
 )
-from algorithm.utils import get_average_rotation
+from common.motion_stability import MOTION_WINDOW_FRAMES, rotation_rms_degrees
 import common.usb_cdc as usb_cdc_mod
 
 # torch, HandStateMachine, ManoState and MoCapConfig are imported inside
@@ -57,7 +57,7 @@ class StreamError(Exception):
     """IMU 数据流不可用。"""
 
 
-def compute_motion_rms(buffer, n: int = 30, imu_ids=None) -> tuple[float, float]:
+def compute_motion_rms(buffer, n: int = MOTION_WINDOW_FRAMES, imu_ids=None) -> tuple[float, float]:
     """最近 n 帧的运动 RMS（度）。返回 (整体 RMS, 最差单 IMU RMS)。
 
     imu_ids 限定检查范围；根标定只检查手腕 (0,)，后续阶段检查全手。
@@ -72,10 +72,7 @@ def compute_motion_rms(buffer, n: int = 30, imu_ids=None) -> tuple[float, float]
             frames.append(frame)
     if len(frames) < 5:
         return 0.0, 0.0
-    rots = [f.imu_rotation for f in frames]
-    mean = get_average_rotation(rots)
-    dev_deg = np.degrees(np.stack([(r * mean.inv()).magnitude() for r in rots]))
-    rms_per_imu = np.sqrt(np.mean(dev_deg ** 2, axis=0))
+    rms_per_imu = rotation_rms_degrees(np.stack([f.imu_rotation.as_quat() for f in frames]))
     if imu_ids is not None:
         rms_per_imu = rms_per_imu[np.asarray(tuple(imu_ids), dtype=int)]
     return float(np.mean(rms_per_imu)), float(np.max(rms_per_imu))

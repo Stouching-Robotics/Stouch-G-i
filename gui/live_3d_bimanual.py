@@ -52,8 +52,9 @@ from gui.live_3d import (  # noqa: E402
     hand_display_basis, place_hands_at_wrist_anchors)
 from gui.rendering.tactile_overlay import (  # noqa: E402
     draw_bimanual_tactile_overlay)
+from gui.tactile_view import TactileInputs  # noqa: E402
 from gui.rendering.tactile_pressure_hand import (  # noqa: E402
-    PressureHandMapper, draw_pressure_color_points, draw_pressure_tiles)
+    PressureHandMapper)
 from glove_io.recording import JointPositionSmoother  # noqa: E402
 from glove_io.session import view_state_metadata  # noqa: E402
 from sdk.device import DeviceManager  # noqa: E402
@@ -550,27 +551,16 @@ class BimanualViewer(Live3DViewer):
         self._redraw_requested = True
 
     def _draw_tactile(self, img):
-        # Force comes from the SDK already in newtons, so it is drawn with the
-        # newton scale: ``newtons=True`` on the mesh overlays, and
-        # ``linear_fitted=True`` on the fixed matrix card.  The ADC-scale
-        # threshold slider no longer applies -- newtons carry their own zero.
-        if (self.display_mode == "hand" and self._pressure_mappers
-                and self.pressure_display_mode != "none"):
-            draw_args = (
-                img, self._camera(), self._controlled_display_mesh_slots(),
-                self.tactile_frames, self._pressure_mappers,
-                {"left": False, "right": False},
-            )
-            if self.pressure_display_mode == "tiles":
-                draw_pressure_tiles(*draw_args, newtons=True)
-            else:
-                draw_pressure_color_points(*draw_args, newtons=True)
-        draw_bimanual_tactile_overlay(
-            img,
-            self.tactile_frames,
-            scale=self.tactile_scale,
-            linear_fitted=True,
-        )
+        panel, surface = self._tactile_choices()
+        inputs = self._tactile_inputs(TactileInputs({}, self.tactile_frames, self.tactile_frames))
+        self._draw_tactile_surface(img, inputs, surface, newtons=True)
+        # The live fixed view receives N without an ADC threshold. Playback
+        # has raw ADC and routes through the same matrix component.
+        if not self._is_replaying():
+            draw_bimanual_tactile_overlay(
+                img, inputs.raw, scale=self.tactile_scale, linear_fitted=True)
+        else:
+            self._draw_tactile_matrix(img, inputs, panel, draw_bimanual_tactile_overlay)
 
 
 def main(argv=None):

@@ -1,7 +1,7 @@
 {
-  "release_version": "2.3.3",
-  "sdk_version": "2.5.3",
-  "gui_version": "2.2.3",
+  "release_version": "2.3.12",
+  "sdk_version": "2.5.12",
+  "gui_version": "2.2.13",
   "edition": "user",
-  "date": "2026-12-03"
+  "date": "2026-12-09"
 }

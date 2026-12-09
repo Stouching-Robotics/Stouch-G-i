@@ -23,11 +23,11 @@ from time import time_ns
 import cv2
 import numpy as np
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QSignalBlocker, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QSlider, QSplitter, QVBoxLayout, QWidget)
+    QScrollArea, QSlider, QSplitter, QStyle, QStyleOptionComboBox, QToolTip, QVBoxLayout, QWidget)
 
 from common.i18n import L  # noqa: E402
 
@@ -86,6 +86,14 @@ def canvas_pixel_size_for(w: int, h: int, dpr: float = 1.0) -> tuple[int, int]:
     cw = max(MIN_CANVAS_W, cw // CANVAS_SNAP * CANVAS_SNAP)
     ch = max(MIN_CANVAS_H, ch // CANVAS_SNAP * CANVAS_SNAP)
     return cw, ch
+
+
+def initial_widescreen_size(screen, preferred_width: int) -> tuple[int, int]:
+    """Fit a 16:9 client area on the current screen, with space for window chrome."""
+    available = screen.availableGeometry()
+    units = max(1, min(preferred_width // 16, int(available.width() * .95) // 16,
+                       int(available.height() * .92) // 9))
+    return units * 16, units * 9
 
 
 def ensure_qapp() -> QApplication:
@@ -203,7 +211,7 @@ class _CanvasArea(QWidget):
         self.view_control_visibility_changed.emit(visible)
 
     def _place_view_control(self) -> None:
-        """Place the compact camera control between record and tactile cards.
+        """Float the camera control at the upper right of the full viewport.
 
         Once the user has dragged the panel somewhere, that position is what is
         kept: a resize only nudges it back inside the window.  Re-anchoring it
@@ -213,7 +221,7 @@ class _CanvasArea(QWidget):
         if self._view_control.was_moved_by_user():
             self._view_control._move_to(self._view_control.pos())
             return
-        preferred_y = 70
+        preferred_y = 56
         max_y = max(margin, self.height() - self._view_control.height() - margin)
         self._view_control.move(
             max(margin, self.width() - self._view_control.width() - margin),
@@ -324,7 +332,14 @@ class _CanvasArea(QWidget):
     def keyPressEvent(self, ev) -> None:  # noqa: N802
         ctrl = self._controller
         if ev.key() == Qt.Key_Escape:
-            ctrl.exit_requested = True
+            host = self.window()
+            if not isinstance(host, QtCanvas):
+                ev.ignore()
+                return
+            if host._replay_active:
+                host._return_to_live_view()
+            else:
+                ctrl.exit_requested = True
             ev.accept()
             return
         txt = ev.text()
@@ -353,6 +368,7 @@ class _ViewControl(QWidget):
     """
 
     WIDTH, HEIGHT = 160, 210
+    SCALE = .75
     CX, CY = 80.0, 70.0
     OUTER_R, INNER_R = 62.0, 44.0
     # Small, deliberately understated: it sits in the panel's top-right corner,
@@ -376,7 +392,7 @@ class _ViewControl(QWidget):
         self._repeat = QTimer(self)
         self._repeat.setInterval(85)
         self._repeat.timeout.connect(self._repeat_direction)
-        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setFixedSize(round(self.WIDTH * self.SCALE), round(self.HEIGHT * self.SCALE))
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -391,6 +407,9 @@ class _ViewControl(QWidget):
     def was_moved_by_user(self) -> bool:
         """Whether the user has placed the panel, rather than the default anchor."""
         return self._moved_by_user
+
+    def _design_point(self, pos) -> QPointF:
+        return QPointF(pos.x() / self.SCALE, pos.y() / self.SCALE)
 
     def _request_close(self) -> None:
         """Hide the panel; the top bar's toggle button is the way back.
@@ -481,7 +500,8 @@ class _ViewControl(QWidget):
         if ev.button() != Qt.LeftButton:
             ev.ignore()
             return
-        hit = self._hit(ev.position())
+        point = self._design_point(ev.position())
+        hit = self._hit(point)
         self._pressed = hit
         if hit == "move":
             self._drag_offset = (
@@ -489,7 +509,7 @@ class _ViewControl(QWidget):
             self.setCursor(Qt.ClosedHandCursor)
         elif hit == "roll":
             self._rolling = True
-            self._last_pointer_angle = self._pointer_angle(ev.position())
+            self._last_pointer_angle = self._pointer_angle(point)
         elif hit == "reset":
             callback = getattr(self._controller, "_view_control_reset", None)
             if callback is not None:
@@ -514,7 +534,7 @@ class _ViewControl(QWidget):
             ev.accept()
             return
         if self._rolling and (ev.buttons() & Qt.LeftButton):
-            angle = self._pointer_angle(ev.position())
+            angle = self._pointer_angle(self._design_point(ev.position()))
             delta = self._normalized_delta(angle, self._last_pointer_angle)
             self._last_pointer_angle = angle
             callback = getattr(self._controller, "_view_control_roll", None)
@@ -522,7 +542,7 @@ class _ViewControl(QWidget):
                 callback(delta)
             self.update()
         else:
-            hovered = self._hit(ev.position())
+            hovered = self._hit(self._design_point(ev.position()))
             if hovered != self._hovered:
                 self._hovered = hovered
                 if hovered == "move":
@@ -573,6 +593,7 @@ class _ViewControl(QWidget):
     def paintEvent(self, ev) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.scale(self.SCALE, self.SCALE)
 
         # Floating translucent panel, kept readable over both bright and dark scenes.
         painter.setPen(QPen(QColor(74, 96, 128, 185), 1.0))
@@ -710,8 +731,8 @@ class QtCanvas(QWidget):
                  show_orientation_button: bool = False,
                  show_selector_button: bool = False,
                  show_dongle_reboot_button: bool = False,
-                 show_view_control_button: bool = True):
-        super().__init__()
+                 show_view_control_button: bool = True, parent=None):
+        super().__init__(parent)
         # Dark navy-blue chrome to match the in-canvas palette.
         self.setStyleSheet(
             "QWidget { background-color: #121826; color: #cfe0f5; }"
@@ -729,6 +750,11 @@ class QtCanvas(QWidget):
         self._controller = controller
         self._display_modes = list(display_modes or [])
         self._tactile_panel_modes = list(tactile_panel_modes or [])
+        self._live_surface_control = show_surface_color
+        self._standalone_replay = bool(getattr(controller, "_standalone_replay", False))
+        self._recorded_tactile = callable(getattr(controller, "set_replay_tactile_modes", None))
+        self._saved_tactile_controls = None
+        self._live_tactile_threshold_widget = None
         self.setWindowTitle(title or "Live 3D")
         # Windows can choose different fallback faces for Chinese and Latin
         # glyphs.  A single UI face keeps both language modes at identical
@@ -738,11 +764,13 @@ class QtCanvas(QWidget):
         # The canvas itself aspect-fits its 1280x720 source, so it is safe to
         # let the window shrink to a normal laptop-sized work area.  Controls
         # that cannot fit horizontally live in a scrollable toolbar below.
-        self.setMinimumSize(720, 480)
+        self._recording_replay = None
+        self._replay_active = False
+        self._replay_escape = None
         self._area = _CanvasArea(self, controller, w, h)
         self.raw_imu_chart = None
 
-        layout = QVBoxLayout(self)
+        layout = self._live_layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
@@ -768,22 +796,25 @@ class QtCanvas(QWidget):
         self._baseline_status: QLabel | None = None
         self._orientation_button: QPushButton | None = None
         self._selector_button: QPushButton | None = None
+        self._replay_button: QPushButton | None = None
         self._dongle_reboot_button: QPushButton | None = None
         self._view_control_button: QPushButton | None = None
 
         # Top bar: the optional tactile-panel selector stays at the left edge;
         # display, language and pressure controls remain right-aligned.
+        show_replay_button = parent is None and callable(getattr(controller, "set_replay_frame", None))
         if (self._display_modes or lang_button or show_baseline
-                or show_surface_color or self._tactile_panel_modes
-                or show_orientation_button or show_selector_button
+                or show_surface_color or self._tactile_panel_modes or self._recorded_tactile
+                or show_orientation_button or show_selector_button or show_replay_button
                 or show_dongle_reboot_button or show_view_control_button):
-            top = QWidget()
+            # Inherit the viewer's font and stylesheet before measuring combos.
+            top = QWidget(self)
             top_layout = QHBoxLayout(top)
             top_layout.setContentsMargins(10, 6, 10, 6)
-            if self._tactile_panel_modes:
+            if self._tactile_panel_modes or self._recorded_tactile:
                 self._tactile_panel_label = QLabel()
                 self._tactile_panel_label.setFocusPolicy(Qt.NoFocus)
-                self._tactile_panel_combo = QComboBox()
+                self._tactile_panel_combo = QComboBox(top)
                 self._tactile_panel_combo.setFocusPolicy(Qt.NoFocus)
                 self._tactile_panel_combo.setMinimumHeight(36)
                 self._tactile_panel_combo.setMinimumWidth(150)
@@ -796,7 +827,7 @@ class QtCanvas(QWidget):
                 top_layout.addWidget(self._tactile_panel_combo)
             top_layout.addStretch(1)
             if self._display_modes:
-                self._display_combo = QComboBox()
+                self._display_combo = QComboBox(top)
                 self._display_combo.setFocusPolicy(Qt.NoFocus)
                 big = self._display_combo.font()
                 big.setBold(True)
@@ -833,6 +864,12 @@ class QtCanvas(QWidget):
                 self._selector_button.clicked.connect(self._on_selector_button)
                 self._retranslate_selector_button()
                 top_layout.addWidget(self._selector_button)
+            if show_replay_button:
+                self._replay_button = QPushButton()
+                self._replay_button.setObjectName("openRecordingReplay")
+                self._replay_button.clicked.connect(self._on_replay_button)
+                self._retranslate_replay_button()
+                top_layout.addWidget(self._replay_button)
             if show_dongle_reboot_button:
                 self._dongle_reboot_button = QPushButton()
                 self._dongle_reboot_button.setFocusPolicy(Qt.NoFocus)
@@ -933,19 +970,21 @@ class QtCanvas(QWidget):
                 # Born hidden: the controller reveals the group once a tactile
                 # panel view is selected (see set_baseline_controls_visible).
                 self.set_baseline_controls_visible(False)
-            if show_surface_color:
+            if show_surface_color or self._recorded_tactile:
                 self._pressure_mode_label = QLabel()
                 self._pressure_mode_label.setFocusPolicy(Qt.NoFocus)
-                self._pressure_mode_combo = QComboBox()
+                self._pressure_mode_combo = QComboBox(top)
                 self._pressure_mode_combo.setFocusPolicy(Qt.NoFocus)
                 self._pressure_mode_combo.setMinimumHeight(36)
                 self._pressure_mode_combo.setMinimumWidth(120)
                 self._populate_pressure_mode_combo()
+                self._select_pressure_mode(getattr(controller, "pressure_display_mode", "none"))
                 self._pressure_mode_combo.currentIndexChanged.connect(
                     self._on_pressure_mode)
                 self._retranslate_pressure_mode()
                 top_layout.addWidget(self._pressure_mode_label)
                 top_layout.addWidget(self._pressure_mode_combo)
+            self._set_tactile_combo_visibility()
             if show_orientation_button:
                 self._orientation_button = QPushButton()
                 self._orientation_button.setFocusPolicy(Qt.NoFocus)
@@ -958,37 +997,47 @@ class QtCanvas(QWidget):
             # keeps its natural minimum width and the bar gains a horizontal
             # scrollbar only when needed; at ordinary desktop widths it still
             # behaves like the original single-row toolbar.
-            top.setMinimumWidth(top_layout.minimumSize().width())
-            toolbar = QScrollArea()
+            toolbar = QScrollArea(self)
             toolbar.setWidget(top)
             toolbar.setWidgetResizable(True)
             toolbar.setFrameShape(QFrame.NoFrame)
             toolbar.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             toolbar.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             # Leave room for both pose-control rows and the horizontal scrollbar.
-            toolbar.setMinimumHeight(56)
-            toolbar.setMaximumHeight(80)
+            minimum_height = max(72, top_layout.minimumSize().height()
+                                 + toolbar.horizontalScrollBar().sizeHint().height() + 12)
+            toolbar.setMinimumHeight(minimum_height)
+            toolbar.setMaximumHeight(max(80, minimum_height))
             layout.addWidget(toolbar)
 
         layout.addWidget(self._area, 1)
 
-        extra = 0
-        if (self._display_modes or lang_button or show_baseline
-                or show_surface_color or self._tactile_panel_modes
-                or show_orientation_button or show_selector_button
-                or show_dongle_reboot_button or show_view_control_button):
-            extra += 48
-        # A 1280x720 canvas plus chrome is taller than the usable height of
-        # many 1366x768 laptops.  Start within the available work area instead
-        # of opening partly off-screen; users can still enlarge it afterwards.
-        available = QApplication.primaryScreen().availableGeometry()
-        target_w = min(w, max(720, int(available.width() * 0.95)))
-        target_h = min(h + extra, max(480, int(available.height() * 0.92)))
-        self.resize(target_w, target_h)
-        self.show()
+        # The top-level window owns its size; an embedded canvas follows its host layout.
+        if self.isWindow():
+            width, height = initial_widescreen_size(self.screen(), w)
+            self.setMinimumSize(min(720, width), min(405, height))
+            self.resize(width, height)
+            self.show()
         self._area.setFocus()
 
     # ---- (re)translation --------------------------------------------------
+    @staticmethod
+    def _fit_combo_options(combo: QComboBox, minimum_width: int) -> None:
+        """Fit translated labels within the style's actual combo edit field."""
+        combo.ensurePolished()
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        probe_width = max(256, minimum_width)
+        option.rect = QRect(0, 0, probe_width, max(36, combo.minimumHeight()))
+        field = combo.style().subControlRect(
+            QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, combo)
+        chrome = max(0, probe_width - field.width())
+        metrics = combo.fontMetrics()
+        widest = max((metrics.horizontalAdvance(combo.itemText(i))
+                      for i in range(combo.count())), default=0)
+        # The label renderer may inset its text further inside the edit field.
+        combo.setMinimumWidth(max(minimum_width, widest + chrome + 8))
+
     def _display_options(self) -> list[tuple[str, str]]:
         fn = getattr(self._controller, "_display_mode_options", None)
         if fn is not None:
@@ -1002,6 +1051,7 @@ class QtCanvas(QWidget):
         self._display_combo.clear()
         for value, label in self._display_options():
             self._display_combo.addItem(label, value)
+        self._fit_combo_options(self._display_combo, 170)
         self._display_combo.blockSignals(False)
 
     def _select_display_mode(self, mode: str | None) -> None:
@@ -1121,9 +1171,31 @@ class QtCanvas(QWidget):
             self._contact_blend.setToolTip(tip)
             self._contact_blend.setAccessibleName(L('对指 Blend', 'Contact blend'))
 
+    def pressure_manual_control_canvas_rect(self, canvas_shape):
+        """Only manually placed controls constrain card anchors."""
+        if not self._area._view_control.was_moved_by_user():
+            return None
+        return self.pressure_view_control_canvas_rect(canvas_shape)
+
+    def pressure_view_control_canvas_rect(self, canvas_shape):
+        """Return the visible pad's bounds in the same space as the cards."""
+        area = self._area
+        control = area._view_control
+        if not area.view_control_visible() or control.isHidden():
+            return None
+        fitted = area.fitted_rect()
+        if fitted.width() <= 0 or fitted.height() <= 0:
+            return None
+        height, width = canvas_shape[:2]
+        box = control.geometry()
+        return (round((box.left() - fitted.x()) * width / fitted.width()),
+                round((box.top() - fitted.y()) * height / fitted.height()),
+                round((box.right() + 1 - fitted.x()) * width / fitted.width()),
+                round((box.bottom() + 1 - fitted.y()) * height / fitted.height()))
+
     def retranslate(self) -> None:
-        self._retranslate_contact_controls()
         """Refresh combo items + language button text after a language change."""
+        self._retranslate_contact_controls()
         if self._display_combo is not None:
             current = self._display_combo.currentData()
             self._populate_display_combo()
@@ -1135,10 +1207,19 @@ class QtCanvas(QWidget):
         self._retranslate_pressure_mode()
         self._retranslate_orientation_button()
         self._retranslate_selector_button()
+        self._retranslate_replay_button()
         self._retranslate_dongle_reboot_button()
         self._retranslate_view_control_button()
         if self.raw_imu_chart is not None:
             self.raw_imu_chart.retranslate()
+        replay = self._recording_replay
+        if replay is not None:
+            replay.retranslate()
+        host = self.window()
+        if getattr(host, "viewport", None) is self:
+            retranslate = getattr(host, "retranslate", None)
+            if callable(retranslate):
+                retranslate()
 
     def _on_lang_toggle(self) -> None:
         fn = getattr(self._controller, "_toggle_language", None)
@@ -1151,7 +1232,73 @@ class QtCanvas(QWidget):
         if hasattr(self._controller, "request_selector"):
             self._controller.request_selector = True
 
+    def _retranslate_replay_button(self) -> None:
+        if self._replay_button is not None:
+            self._replay_button.setText(L("录制回放", "Recording playback"))
+
+    def _on_replay_button(self) -> None:
+        if self._replay_active:
+            self._recording_replay.raise_()
+            self._recording_replay.activateWindow()
+            return
+        from gui.replay_launcher import create_replay_controls_dialog
+
+        replay = self._recording_replay
+        if replay is None:
+            replay = self._recording_replay = create_replay_controls_dialog(self)
+            replay.panel.frame_ready.connect(self._set_replay_frame)
+            replay.finished.connect(self._finish_replay)
+            self._replay_escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+            self._replay_escape.setContext(Qt.ShortcutContext.WindowShortcut)
+            self._replay_escape.activated.connect(self._return_to_live_view)
+            self._place_replay_controls(replay)
+        self._replay_active = True
+        self._use_recorded_tactile_controls()
+        self._replay_escape.setEnabled(True)
+        replay.show()
+        replay.raise_()
+        replay.activateWindow()
+        replay.panel.activate()
+
+    def _place_replay_controls(self, replay) -> None:
+        replay.adjustSize()
+        parent = self.frameGeometry()
+        available = self.screen().availableGeometry()
+        margin = 16
+        replay.resize(min(2 * replay.width(), available.width() - 2 * margin), replay.height())
+        width, height = replay.width(), replay.height()
+        bottom = min(parent.bottom(), available.bottom())
+        x = min(parent.right(), available.right()) - width - margin
+        y = min(bottom + margin, available.bottom() - height - margin * 2)
+        replay.move(max(available.left(), x), max(available.top(), y))
+
+    def _set_replay_frame(self, frame) -> None:
+        callback = getattr(self._controller, "present_recorded_frame", None)
+        if callback is None:
+            self._controller.set_replay_frame(frame)
+        else:
+            callback(self._recording_replay.panel._recording, frame)
+
+    def _return_to_live_view(self) -> None:
+        if self._replay_active:
+            self._recording_replay.reject()
+
+    def _finish_replay(self) -> None:
+        self._controller.end_replay()
+        self._replay_active = False
+        self._restore_live_tactile_controls()
+        self._replay_escape.setEnabled(False)
+        self._area.setFocus()
+    def keyPressEvent(self, ev) -> None:  # noqa: N802
+        if ev.key() == Qt.Key.Key_Escape and self._replay_active:
+            self._return_to_live_view()
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
+
     def _on_dongle_reboot(self) -> None:
+        if self._replay_active:
+            return
         callback = getattr(self._controller, "_on_reboot_dongle", None)
         if callback is not None:
             callback()
@@ -1160,11 +1307,15 @@ class QtCanvas(QWidget):
 
 
     def _on_baseline_toggled(self, checked: bool) -> None:
+        if self._replay_active:
+            return
         callback = getattr(self._controller, "_on_use_baseline_toggled", None)
         if callback is not None:
             callback(bool(checked))
 
     def _on_recollect_baseline(self) -> None:
+        if self._replay_active:
+            return
         callback = getattr(self._controller, "_on_recollect_baseline", None)
         if callback is not None:
             callback()
@@ -1179,11 +1330,79 @@ class QtCanvas(QWidget):
         if callback is not None:
             callback()
 
+    def _uses_recorded_tactile(self) -> bool:
+        return self._recorded_tactile and (self._replay_active or self._standalone_replay)
+
+    def _set_tactile_combo_visibility(self):
+        for label, combo, live in (
+            (self._tactile_panel_label, self._tactile_panel_combo, bool(self._tactile_panel_modes)),
+            (self._pressure_mode_label, self._pressure_mode_combo, self._live_surface_control),
+        ):
+            if combo is not None:
+                visible = live or self._uses_recorded_tactile()
+                label.setVisible(visible)
+                combo.setVisible(visible)
+
+    def _use_recorded_tactile_controls(self):
+        if not self._recorded_tactile:
+            return
+        panel = self._tactile_panel_combo.currentData()
+        surface = self._pressure_mode_combo.currentData() if self._live_surface_control else "none"
+        widgets = (self._baseline_toggle, self._baseline_button, self._baseline_status,
+                   self.raw_imu_chart)
+        visible = [widget for widget in widgets if widget is not None and not widget.isHidden()]
+        threshold_widget = self._live_tactile_threshold_widget
+        threshold_enabled = threshold_widget is not None and threshold_widget.isEnabled()
+        if threshold_widget is not None:
+            threshold_widget.setEnabled(False)
+        self._saved_tactile_controls = panel, surface, visible, threshold_enabled
+        for widget in visible:
+            widget.hide()
+        self.hide_baseline_overlay()
+        self._retranslate_tactile_panel()
+        self._retranslate_pressure_mode()
+        if panel is None:
+            panel = self._controller._default_tactile_panel
+        self._select_tactile_panel_mode(panel)
+        self._select_pressure_mode(surface)
+        self._set_tactile_combo_visibility()
+        self._controller.begin_replay_tactile(
+            self._tactile_panel_combo.currentData(), self._pressure_mode_combo.currentData())
+
+    def _restore_live_tactile_controls(self):
+        if self._saved_tactile_controls is None:
+            return
+        panel, surface, visible, threshold_enabled = self._saved_tactile_controls
+        self._saved_tactile_controls = None
+        if self._live_tactile_threshold_widget is not None:
+            self._live_tactile_threshold_widget.setEnabled(threshold_enabled)
+        self._retranslate_tactile_panel()
+        self._retranslate_pressure_mode()
+        self._select_tactile_panel_mode(panel)
+        self._select_pressure_mode(surface)
+        self._set_tactile_combo_visibility()
+        for widget in visible:
+            widget.show()
+        refresh_baseline = getattr(self._controller, "_update_baseline_status", None)
+        if refresh_baseline is not None:
+            refresh_baseline()
+
+    def _apply_recorded_tactile_modes(self):
+        self._controller.set_replay_tactile_modes(
+            self._tactile_panel_combo.currentData(), self._pressure_mode_combo.currentData())
+
     def _tactile_panel_options(self) -> list[tuple[str, str]]:
         fn = getattr(self._controller, "_tactile_panel_mode_options", None)
-        if fn is not None:
-            return [tuple(item) for item in fn()]
-        return self._tactile_panel_modes
+        options = [tuple(item) for item in fn()] if fn is not None else self._tactile_panel_modes
+        if not self._uses_recorded_tactile():
+            return options
+        if not options:
+            options = [
+                ("off", L("关闭", "Off")),
+                ("matrix", L("压力矩阵 (ADC)", "Pressure matrix (ADC)")),
+                ("linear_matrix", L("力矩阵 (N)", "Force matrix (N)")),
+            ]
+        return [item for item in options if item[0] in {"off", "matrix", "linear_matrix"}]
 
     def _populate_tactile_panel_combo(self) -> None:
         if self._tactile_panel_combo is None:
@@ -1192,15 +1411,20 @@ class QtCanvas(QWidget):
         self._tactile_panel_combo.clear()
         for value, label in self._tactile_panel_options():
             self._tactile_panel_combo.addItem(label, value)
+        self._fit_combo_options(self._tactile_panel_combo, 150)
         self._tactile_panel_combo.blockSignals(False)
 
     def _select_tactile_panel_mode(self, mode: str | None) -> None:
         if self._tactile_panel_combo is None:
             return
         index = self._tactile_panel_combo.findData(mode or "off")
-        self._tactile_panel_combo.setCurrentIndex(max(0, index))
+        with QSignalBlocker(self._tactile_panel_combo):
+            self._tactile_panel_combo.setCurrentIndex(max(0, index))
 
     def _on_tactile_panel_mode(self, index: int) -> None:
+        if self._uses_recorded_tactile():
+            self._apply_recorded_tactile_modes()
+            return
         callback = getattr(self._controller, "_on_tactile_panel_mode", None)
         if callback is not None and self._tactile_panel_combo is not None:
             callback(self._tactile_panel_combo.itemData(index))
@@ -1209,6 +1433,12 @@ class QtCanvas(QWidget):
         fn = getattr(self._controller, "_pressure_display_mode_options", None)
         if fn is not None:
             return [tuple(item) for item in fn()]
+        if self._uses_recorded_tactile():
+            return [
+                ("none", L("无", "None")),
+                ("points", L("压力点", "Pressure points")),
+                ("tiles", L("方片", "Tiles")),
+            ]
         return [("points", "Pressure points"), ("tiles", "Tiles")]
 
     def _populate_pressure_mode_combo(self) -> None:
@@ -1218,17 +1448,20 @@ class QtCanvas(QWidget):
         self._pressure_mode_combo.clear()
         for value, label in self._pressure_mode_options():
             self._pressure_mode_combo.addItem(label, value)
+        self._fit_combo_options(self._pressure_mode_combo, 120)
         self._pressure_mode_combo.blockSignals(False)
-        self._select_pressure_mode(
-            getattr(self._controller, "pressure_display_mode", "none"))
 
     def _select_pressure_mode(self, mode: str | None) -> None:
         if self._pressure_mode_combo is None:
             return
         index = self._pressure_mode_combo.findData(mode or "none")
-        self._pressure_mode_combo.setCurrentIndex(max(0, index))
+        with QSignalBlocker(self._pressure_mode_combo):
+            self._pressure_mode_combo.setCurrentIndex(max(0, index))
 
     def _on_pressure_mode(self, index: int) -> None:
+        if self._uses_recorded_tactile():
+            self._apply_recorded_tactile_modes()
+            return
         callback = getattr(self._controller, "_on_pressure_display_mode", None)
         if callback is not None and self._pressure_mode_combo is not None:
             callback(self._pressure_mode_combo.itemData(index))
@@ -1368,7 +1601,7 @@ class QtCanvas(QWidget):
                                 poll=self._refresh_raw_imu)
             splitter = QSplitter(Qt.Horizontal, self)
             splitter.setChildrenCollapsible(False)
-            self.layout().replaceWidget(self._area, splitter)
+            self._live_layout.replaceWidget(self._area, splitter)
             splitter.addWidget(chart)
             splitter.addWidget(self._area)
             splitter.setSizes([self.width() * 3 // 5, self.width() * 2 // 5])
@@ -1430,5 +1663,6 @@ class QtCanvas(QWidget):
         self._area._view_control.update()
 
     def closeEvent(self, ev) -> None:  # noqa: N802
+        self._return_to_live_view()
         self._controller.exit_requested = True
         ev.accept()

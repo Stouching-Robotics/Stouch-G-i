@@ -1,10 +1,11 @@
-# CPython 3.10 x86-64. The MANO calibration path uses the CPU wheel.
+# CPython 3.10. PyTorch CPU wheels are indexed differently on Linux ARM64.
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 numpy==1.22.4
 scipy==1.11.4
 scikit-learn==1.5.2
-torch==2.3.0+cpu
+torch==2.3.0+cpu ; platform_machine == "x86_64" or platform_machine == "AMD64"
+torch==2.3.0 ; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
 manotorch @ git+https://github.com/lixiny/manotorch.git@a2a70c591f91551078b7bb2af9b5d9f275b626e0
 chumpy==0.70
 deprecation==2.1.0

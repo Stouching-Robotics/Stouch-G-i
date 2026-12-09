@@ -14,7 +14,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from glove_io.session import (
-    session_metadata_path,
+    release_recording_path,
+    reserve_recording_path,
     update_session_metadata,
     write_session_metadata,
 )
@@ -570,31 +571,21 @@ class BimanualRecordingSession:
     def frame_count(self) -> int:
         return self.recorder.frame_count if self.recorder is not None else 0
 
-    def _allocate_output_path(self, take_index: int) -> Path:
-        base = self.base_output_path
-        if (take_index == 1 and not base.exists()
-                and not session_metadata_path(base).exists()):
-            return base
-        if base.name == "chunk-000.parquet":
-            root, session_stem = base.parent.parent, base.parent.name
-        else:
-            root, session_stem = base.parent, base.stem
-        ordinal = max(2, int(take_index))
-        while True:
-            candidate = root / f"{session_stem}_take_{ordinal:03d}" / base.name
-            if (not candidate.exists()
-                    and not session_metadata_path(candidate).exists()):
-                return candidate
-            ordinal += 1
-
     def start(self, now_s: float) -> bool:
         if not self.enabled or self.state not in {"idle", "saved"}:
             return False
-        self.take_index += 1
-        self.output_path = self._allocate_output_path(self.take_index)
-        self.recorder = BimanualRecorder(
-            self.output_path, self.episode_index, self.task_index,
-            self.checkpoint_frames, serials=self.serials)
+        take_index = self.take_index + 1
+        output_path = reserve_recording_path(self.base_output_path, take_index)
+        try:
+            recorder = BimanualRecorder(
+                output_path, self.episode_index, self.task_index,
+                self.checkpoint_frames, serials=self.serials)
+        except Exception:
+            release_recording_path(output_path)
+            raise
+        self.take_index = take_index
+        self.output_path = output_path
+        self.recorder = recorder
         self.started_s = float(now_s)
         self.metadata_written = False
         self.saved_path = None
@@ -639,6 +630,7 @@ class BimanualRecordingSession:
                 updates["view"] = self._stop_view_metadata
             update_session_metadata(self.output_path, updates)
             self.saved_paths.append(saved)
+        release_recording_path(self.output_path)
         self._stop_view_metadata = None
         self.saved_path = saved
         self.state = "saved"

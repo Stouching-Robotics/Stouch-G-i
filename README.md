@@ -1,10 +1,10 @@
 # Stouch G-i 手套 SDK
 
-发行包 **2.3.3** · Python SDK **2.5.3** · 上位机 **2.2.3**。本仓库根目录对应用户发行包的 `src/`，包含 Python SDK、上位机源码、示例、MANO/HAND2mm 手模和配套原生扩展。
+发行包 **2.3.12** · Python SDK **2.5.12** · 上位机 **2.2.13**。本仓库根目录对应用户发行包的 `src/`，包含 Python SDK、上位机源码、示例、MANO/HAND2mm 手模和配套 PyArmor 运行时。
 
 ## 安装和离线验证
 
-在仓库根目录使用 64 位 CPython 3.10。Windows 的 `requirements.txt` 包含上位机依赖。Linux x86-64 的离线解算使用 `requirements-sdk.txt`。
+在仓库根目录使用 64 位 CPython 3.10。Windows 的 `requirements.txt` 包含上位机依赖。Linux x86-64 和 ARM64 的离线解算使用 `requirements-sdk.txt`。
 
 ```powershell
 py -3.10 -m venv .venv
@@ -19,7 +19,7 @@ python3.10 -m venv .venv
 .venv/bin/python -m examples.mano_pose rest
 ```
 
-`rest` 在无需手套和标定的情况下输出左右手各 21 个中性关键点和 778 个网格顶点的计数。请保留原生扩展，以及 `assets/hand/` 下的左右手 HAND2mm NPZ 和 MANO PKL。资源的使用和分发条件见 `assets/hand/LICENSE.txt`。
+`rest` 在无需手套和标定的情况下输出左右手各 21 个中性关键点和 778 个网格顶点的计数。请保留 PyArmor 运行时，以及 `assets/hand/` 下的左右手 HAND2mm NPZ 和 MANO PKL。资源的使用和分发条件见 `assets/hand/LICENSE.txt`。
 
 Windows 在虚拟环境中运行 `python main.py` 可进入上位机。兼容旧 MANO/HAND2mm 标定可继续用于同手别、同佩戴条件。使用 Friston 标定或需要补齐动作采样时，在本版上位机重新标定。自适应实时视图左上角可切到“原始 IMU 曲线”，按手别查看 16 个物理通道最近 10 秒的 W、X、Y、Z。只需看 ADC 或可用的 N 值时，可在启动选择器勾选“仅看压力”。
 
@@ -29,7 +29,7 @@ Windows 在虚拟环境中运行 `python main.py` 可进入上位机。兼容旧
 
 - 原始采集使用 `sdk.open_raw_glove("right")`。调用 `read(timeout=...)` 返回物理 IMU 顺序的 16 个 XYZW 四元数和有效掩码，无需佩戴标定。
 - 姿态后处理使用 `sdk.open_pose_processor("right", calibration)`。对同一只手按采集顺序调用 `process(raw)`，通过 `KeypointFrame.joints_m` 读取腕部相对的 21 个米制关键点。
-- 同时需要姿态和触觉的应用可使用 `sdk.open_glove()` 或 `sdk.open_bimanual()`，从实时帧读取 `joints_raw_m`、`joints_smoothed_m`、`tactile_adc` 和 `force_n`。实时连接和姿态处理器均可用 `mesh_vertices_m` 读取最新网格。原始采集、协议、压力与力值换算、佩戴标定及压力标定提供可读 Python 源码。MANO/HAND2mm 姿态后处理模块使用 Cython 编译，扩展文件随包提供。
+- 同时需要姿态和触觉的应用可使用 `sdk.open_glove()` 或 `sdk.open_bimanual()`，从实时帧读取 `joints_raw_m`、`joints_smoothed_m`、`tactile_adc` 和 `force_n`。实时连接和姿态处理器均可用 `mesh_vertices_m` 读取最新网格。原始采集、协议、压力与力值换算、佩戴标定及压力标定提供可读 Python 源码。MANO/HAND2mm 姿态后处理模块使用 PyArmor 保护，运行时随包提供。
 
 G-i 2.0.6 的普通读取随可用压力扫描返回参考 N，`force_source` 为 `reference`。设备差分参数需要当前连接的实测空载基线。绝对力值精度需用已知载荷验证。
 

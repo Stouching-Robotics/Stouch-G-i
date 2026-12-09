@@ -72,16 +72,19 @@ def mesh_array(vertices):
     return mesh if mesh.shape == (778, 3) and np.isfinite(mesh).all() else None
 from gui import APP_VERSION  # noqa: E402
 from gui.raw_imu_history import RawImuHistory  # noqa: E402
+from gui.tactile_view import TactileInputs  # noqa: E402
 from gui.calibration_bindings import (  # noqa: E402
     DEFAULT_CALIBRATION_BINDINGS,
     load_calibration_bindings,
+    mismatched_calibration_serial,
     remembered_calibration,
     save_calibration_binding,
 )
-from gui.calibration_selector import select_calibration_files  # noqa: E402
+from gui.calibration_selector import (  # noqa: E402
+    default_calibration_path, discover_calibration_files, select_calibration_files,
+)
 from gui.live_3d import (  # noqa: E402
-    TACTILE_SCALE_MAX, TACTILE_SCALE_MIN,
-    Live3DViewer, LiveViewState, VIEW3D_CONFIG_PATH,
+    Camera, Live3DViewer, LiveViewState, VIEW3D_CONFIG_PATH,
     align_left_to_right_reference, apply_hand_display_rotation,
     hand_display_basis, place_hands_at_wrist_anchors, put_text, text_size)
 from gui.rendering.tactile import (  # noqa: E402
@@ -89,11 +92,10 @@ from gui.rendering.tactile import (  # noqa: E402
 )
 from gui.rendering.tactile_overlay import (  # noqa: E402
     draw_bimanual_tactile_overlay as draw_full_matrix_tactile_overlay,
-    tactile_card_rects, tactile_cell_for_scale, tactile_grip_rects,
-    tactile_scale_for_cell,
+    tactile_connected_card_rects, tactile_development_layout, tactile_grip_hit_rects,
 )
 from gui.rendering.tactile_pressure_hand import (  # noqa: E402
-    PressureHandMapper, draw_pressure_color_points, draw_pressure_tiles,
+    PressureHandMapper,
 )
 # A display-side helper borrowed from the recorder module: a joint low-pass.
 # It touches no sensor data; it lives there because the recorder is its other
@@ -105,12 +107,12 @@ from sdk.device import (  # noqa: E402
     DeviceManager, GloveHandMismatchError, detect_unbound_glove_links,
     link_kind_of, list_matching_ports, reboot_bluetooth_dongle, set_glove_serial,
 )
-from sdk.calibration import find_latest_hand2mm_calibration  # noqa: E402
+from sdk.calibration import CalibrationProfileCatalog, find_latest_hand2mm_calibration  # noqa: E402
 from sdk import (  # noqa: E402
-    DeviceNotFoundError, StreamTimeoutError,
+    CalibrationError, DeviceNotFoundError, StreamTimeoutError,
     display_firmware_version, firmware_real_version, get_version, open_glove,
     open_pose_processor)
-from common.i18n import L, set_lang  # noqa: E402
+from common.i18n import L, get_lang, set_lang  # noqa: E402
 
 
 DEFAULT_REGISTRY = PROJECT_ROOT / "config" / "glove_devices.json"
@@ -150,15 +152,32 @@ def resolve_calibration_paths(
         calibration_dir: Path | None,
         left_calib: Path | None,
         right_calib: Path | None,
-        sides: tuple[str, ...] = ("left", "right")) -> dict[str, Path]:
-    """Use explicit files or find the newest HAND2mm profile for each active hand."""
+        sides: tuple[str, ...] = ("left", "right"), *,
+        serials: dict[str, str] | None = None) -> dict[str, Path]:
+    """Use explicit files or choose compatible defaults for the active devices."""
     folder = calibration_dir if calibration_dir is not None else DEFAULT_CALIBRATION_DIR
     explicit = {"left": left_calib, "right": right_calib}
-    return {
-        side: (Path(explicit[side]).expanduser() if explicit[side] is not None
-               else find_latest_hand2mm_calibration(folder, side))
-        for side in sides
-    }
+    catalog = CalibrationProfileCatalog()
+    selected = {}
+    for side in sides:
+        serial = (serials or {}).get(side)
+        if explicit[side] is not None:
+            path = Path(explicit[side]).expanduser()
+        elif not serial:
+            path = find_latest_hand2mm_calibration(folder, side)
+        else:
+            if not Path(folder).expanduser().is_dir():
+                raise CalibrationError(f"Calibration directory does not exist: {folder}")
+            paths = discover_calibration_files(folder, side, catalog=catalog, usable_only=True)
+            path = default_calibration_path(paths, serial, catalog)
+            if path is None:
+                raise CalibrationError(L(
+                    "手套 {serial} 在 {folder} 没有可自动使用的标定。若确认使用其他手套的标定，请显式传入 --{side}-calib PATH。",
+                    "No calibration can be selected automatically for glove {serial} in {folder}. "
+                    "To use another glove's calibration, explicitly pass --{side}-calib PATH."
+                ).format(serial=serial, folder=folder, side=side))
+        selected[side] = path
+    return selected
 
 
 def _validate_palm_target_bases(value) -> np.ndarray:
@@ -490,7 +509,8 @@ def draw_bimanual_tactile_overlay(
         linear_fitted: bool = False,
         linear_fit_params: dict[str, dict] | None = None,
         force_frames: dict[str, np.ndarray | None] | None = None,
-        threshold_baselines: dict[str, np.ndarray | None] | None = None) -> np.ndarray:
+        threshold_baselines: dict[str, np.ndarray | None] | None = None,
+        layout=None) -> np.ndarray:
     """Compatibility wrapper for the full-matrix tactile UI."""
     return draw_full_matrix_tactile_overlay(
         img, tactile_frames, threshold=threshold, scale=scale,
@@ -498,7 +518,7 @@ def draw_bimanual_tactile_overlay(
         linear_fitted=linear_fitted,
         linear_fit_params=linear_fit_params,
         force_frames=force_frames,
-        threshold_baselines=threshold_baselines)
+        threshold_baselines=threshold_baselines, layout=layout)
 
 
 def _sdk_force_payload(frame):
@@ -736,6 +756,20 @@ class BimanualViewer(Live3DViewer):
         grid_normal /= max(float(np.linalg.norm(grid_normal)), 1e-9)
         self._bimanual_grid_basis = np.stack([
             self._anchor_axis, grid_forward, grid_normal], axis=1)
+        framing_slots = np.asarray(
+            raw_initial_slots if reference_slots is None else reference_slots,
+            dtype=np.float32).reshape(2, 21, 3).copy()
+        for slot, side in enumerate(("left", "right")):
+            if self.present_sides and side not in self.present_sides:
+                framing_slots[slot] = np.nan
+            elif fixed_rotations[slot] is not None and np.isfinite(framing_slots[slot]).all():
+                framing_slots[slot] = fixed_rotations[slot].apply(framing_slots[slot])
+        framing_slots = place_hands_at_wrist_anchors(
+            framing_slots, separation_m=self.separation_m, anchor_axis=self._anchor_axis)
+        self._pressure_view_reference = [
+            points if np.isfinite(points).all() else None for points in framing_slots]
+        self._pressure_view_mesh_reference = [None, None]
+        self._pressure_view_placement = None
         super().__init__(*args, hand_side="right",
                          display_rotations=fixed_rotations,
                          show_title_in_canvas=False,
@@ -778,11 +812,13 @@ class BimanualViewer(Live3DViewer):
         threshold_slider.valueChanged.connect(lambda value:threshold_value.setText(str(value)))
         threshold_layout.addWidget(threshold_slider,1)
         threshold_layout.addWidget(threshold_value)
+        self._qcanvas._live_tactile_threshold_widget = self._tactile_threshold_row
         self._qcanvas.layout().addWidget(self._tactile_threshold_row)
         self._tactile_threshold_row.setVisible(self.tactile_panel_mode != "off")
         self._relative_reference_slots = self._display_slots().copy()
         # Window title bar is updated once the firmware version is known.
-        self._window_title_shown = self._qcanvas.windowTitle()
+        self._window_title_base = self._qcanvas.windowTitle()
+        self._window_title_shown = self._window_title_base
         # Last (left, right) firmware pair for which the terminal mismatch
         # warning was printed; None while versions match or are unknown.
         self._fw_mismatch_reported = None
@@ -987,12 +1023,11 @@ class BimanualViewer(Live3DViewer):
         fw_parts = [
             f"{side[0].upper()} V{display_firmware_version(version)}"
             for side, version in fw_versions.items()
-            if version is not None
+            if version is not None and statuses.get(side, {}).get("connected", True)
         ]
-        title = self._window_title_shown
+        title = self._window_title_base
         if fw_parts:
-            base = title.split("  hardware: ")[0]
-            title = f"{base}  hardware: {' / '.join(fw_parts)}"
+            title += f"  hardware: {' / '.join(fw_parts)}"
         if title != self._window_title_shown:
             self._window_title_shown = title
             self._qcanvas.setWindowTitle(title)
@@ -1216,6 +1251,110 @@ class BimanualViewer(Live3DViewer):
     def _grid_basis(self):
         return self._bimanual_grid_basis
 
+    def _camera(self):
+        if self._is_replaying():
+            return super()._camera()
+        shape = (self.canvas_h, self.canvas_w)
+        matrix = self.tactile_panel_mode in {"matrix", "linear_matrix"}
+        layout = self._tactile_layout(shape) if matrix else None
+        reference = (self._pressure_camera_reference() if matrix else
+                     [points for points in self._pressure_view_reference if points is not None])
+        if not reference:
+            return super()._camera()
+        cards = tactile_connected_card_rects(shape, self.tactile_scale, layout) if layout else {}
+        grips = tactile_grip_hit_rects(shape, cards, layout)
+        key = shape, matrix, tuple(cards.items()), tuple(grips.items())
+        if self._pressure_view_placement is None or self._pressure_view_placement[0] != key:
+            occluders = [(rect, 10) for rect in cards.values()]
+            occluders.extend((rect, 2) for rect in grips.values())
+            self._pressure_view_placement = key, self._fit_pressure_camera(reference, occluders)
+        distance, pan, yaw, roll = self._pressure_view_placement[1]
+        initial = self._initial_view
+        return Camera(
+            self.view.yaw + yaw, self.view.elev, self.view.dist * distance / initial["dist"],
+            roll_deg=self.view.roll + roll,
+            pan_px=np.asarray(self.view.pan_px) + pan - initial["pan_px"],
+            size=(self.canvas_w, self.canvas_h))
+
+    def _pressure_camera_reference(self):
+        """Use each hand's first displayed mesh to include the palm outline."""
+        for slot, mesh in enumerate(self._display_mesh_slots()):
+            if mesh is not None and self._pressure_view_mesh_reference[slot] is None:
+                self._pressure_view_mesh_reference[slot] = mesh.copy()
+                self._pressure_view_placement = None
+        return [mesh if mesh is not None else joints
+                for mesh, joints in zip(self._pressure_view_mesh_reference, self._pressure_view_reference)
+                if mesh is not None or joints is not None]
+
+    def _fit_pressure_camera(self, reference, occluders):
+        """Frame the session's starting pose without following live motion."""
+        width, height = self.canvas_w, self.canvas_h
+        top = min(92, round(height * .15))
+        bottom = min(round(height * .57), height - 275) if height >= 590 else round(height * .57)
+        # Keep the lower centre clear for the distance panel even while it is closed.
+        bounds = [(18, top, width - 18, bottom)]
+        for (cx0, cy0, cx1, cy1), margin in occluders:
+            next_bounds = []
+            for x0, y0, x1, y1 in bounds:
+                if cx0 >= x1 or cx1 <= x0 or cy0 >= y1 or cy1 <= y0:
+                    next_bounds.append((x0, y0, x1, y1))
+                    continue
+                next_bounds.extend(((x0, y0, cx0 - margin, y1), (cx1 + margin, y0, x1, y1),
+                                    (x0, y0, x1, cy0 - margin), (x0, cy1 + margin, x1, y1)))
+            bounds = [box for box in next_bounds if min(box[2] - box[0], box[3] - box[1]) >= 42]
+        initial = self._initial_view
+        points = np.concatenate(reference)
+        pair = len(reference) == 2
+        fill_fraction = .86 if width >= 950 else .95
+        tilt_penalty = 135 if width >= 950 else 220
+        initial_camera = Camera(initial["yaw"], initial["elev"], initial["dist"],
+                                roll_deg=initial["roll"], size=(width, height))
+        # Some saved views look along the wrist separation axis so both hands
+        # nearly coincide. Try oblique angles only for those camera presets.
+        end_on = pair and abs(initial_camera.fwd @ self._anchor_axis) > .72
+        yaw_offsets = (0, -45, 45, -85, 85) if end_on else (0,)
+        roll_offsets = (0, -30, 30, -60, 60, 90) if pair else (0,)
+        options = []
+        for yaw in yaw_offsets:
+            base = (initial_camera if yaw == 0 else
+                    Camera(initial["yaw"] + yaw, initial["elev"], initial["dist"],
+                           roll_deg=initial["roll"], size=(width, height)))
+            xy = points @ np.stack((base.right, -base.up), axis=1)
+            z = points @ base.fwd
+            for roll in roll_offsets:
+                cosine, sine = np.cos(np.deg2rad(roll)), np.sin(np.deg2rad(roll))
+                rolled = xy @ np.array([[cosine, sine], [-sine, cosine]])
+                for x0, y0, x1, y1 in bounds:
+                    available = np.array([x1 - x0, y1 - y0], dtype=float) * fill_fraction
+                    near = max(initial["dist"] * .5, .08 - z.min())
+                    far = max(near, LiveViewState.DIST_MAX)
+                    for _ in range(12):
+                        distance = (near + far) * .5
+                        projected = base.f * rolled / (distance + z[:, None])
+                        if np.all(np.ptp(projected, axis=0) <= available):
+                            far = distance
+                        else:
+                            near = distance
+                    projected = base.f * rolled / (far + z[:, None])
+                    lower_bound, upper_bound = projected.min(axis=0), projected.max(axis=0)
+                    center = (lower_bound + upper_bound) * .5
+                    half = (upper_bound - lower_bound) * .5
+                    target = np.clip([width * .5, (top + bottom) * .5],
+                                     [x0, y0] + half, [x1, y1] - half)
+                    target -= [width * .5, height * .5]
+                    overlap = 0.0
+                    if end_on:
+                        each = np.split(projected, [len(reference[0])])
+                        lower = np.stack([hand.min(axis=0) for hand in each])
+                        upper = np.stack([hand.max(axis=0) for hand in each])
+                        common = np.maximum(upper.min(axis=0) - lower.max(axis=0), 0)
+                        overlap = common.prod() / max(1., np.prod(upper - lower, axis=1).min())
+                    score = far * (1 + abs(roll) / tilt_penalty + abs(yaw) / 170 + 4 * overlap)
+                    options.append((score, far, target - center, yaw, roll))
+        if options:
+            return min(options, key=lambda option: option[0])[1:]
+        return initial["dist"], np.asarray(initial["pan_px"]), 0, 0
+
     def _draw(self):
         img = super()._draw()
         camera = self._camera()
@@ -1227,7 +1366,8 @@ class BimanualViewer(Live3DViewer):
                 position = tuple(points[index].astype(int) + np.array([8, -8]))
                 cv2.putText(img, label, position, cv2.FONT_HERSHEY_SIMPLEX,
                             0.9, color, 2, cv2.LINE_AA)
-        self._draw_startup_alignment_guide(img)
+        if not self._is_replaying():
+            self._draw_startup_alignment_guide(img)
         return img
 
     def _draw_startup_alignment_guide(self, img: np.ndarray) -> None:
@@ -1276,97 +1416,33 @@ class BimanualViewer(Live3DViewer):
             (x0 + (card_w - subtitle_w) // 2, y0 + 96),
             subtitle_scale, (220, 211, 198), 1)
 
+    def _viewport_tactile_inputs(self):
+        if self._is_replaying():
+            return self._tactile_inputs(None)
+        corrected = {
+            side: bool(self.use_baseline and self.tactile_baseline.get(side) is not None)
+            for side in ("left", "right")
+        }
+        return TactileInputs(self.tactile_frames, self.tactile_raw_frames,
+                             self.tactile_force_frames, corrected, self.tactile_baseline)
+
     def _resizable_tactile_frames(self):
-        """The frames whose card is on screen with a resize handle.
+        return self._tactile_card_frames(self._viewport_tactile_inputs(), self._tactile_choices()[0])
 
-        The two matrix panels are the resizable ones and each is drawn from a
-        different source, so the answer depends on the selected view.
-        """
-        if self.tactile_panel_mode == "matrix":
-            return self.tactile_frames
-        if self.tactile_panel_mode == "linear_matrix":
-            return self.tactile_raw_frames
-        return {}
-
-    def _tactile_grip_at(self, x, y):
-        """The resize handle under the cursor, ready to drive a drag.
-
-        The cards are composite images inside the frame, not widgets, so their
-        geometry belongs to the overlay renderer; asking it here keeps one
-        source of truth for where a card is and therefore for where its
-        handle is.
-        """
-        frames = self._resizable_tactile_frames()
-        if not frames:
+    def _tactile_layout(self, shape):
+        canvas = getattr(self, "_qcanvas", None)
+        if canvas is None or not hasattr(self, "_tactile_resize"):
             return None
-        # Must be the canvas the overlay was actually drawn into -- the overlay
-        # is rendered from the real buffer's shape -- or the handles would be
-        # computed for one size and drawn at another, and stop responding.
-        shape = (self.canvas_h, self.canvas_w)
-        handles = tactile_grip_rects(shape, frames, self.tactile_scale)
-        cards = tactile_card_rects(shape, frames, self.tactile_scale)
-        start_cell = tactile_cell_for_scale(self.tactile_scale, shape)
-        for side, (x0, y0, x1, y1) in handles.items():
-            if x0 <= x <= x1 and y0 <= y <= y1:
-                card = cards[side]
-                # The drag is measured from the card's outer edge and its
-                # bottom -- the two sides that stay put while it grows.
-                anchor_x = float(card[0] if side == "left" else card[2])
-                anchor_y = float(card[3])
-                return {
-                    "anchor_x": anchor_x,
-                    "anchor_y": anchor_y,
-                    "span_x": max(abs(float(x) - anchor_x), 1.0),
-                    "span_y": max(anchor_y - float(y), 1.0),
-                    "start_cell": start_cell,
-                }
-        return None
-
-    def _drag_tactile_resize(self, x, y) -> None:
-        """Resize the cards so the handle keeps following the cursor.
-
-        Both directions count: the handle travels sideways as the card widens
-        and upwards as it grows taller, and whichever way the cursor was
-        pulled furthest sets the size.  Sliding only sideways therefore
-        resizes, and so does pulling only upwards.
-
-        The size is chosen in cell steps rather than by scaling the current
-        scale: on a 1280x720 canvas a card runs out of frame after about a
-        quarter more growth, so a scale-driven drag would stall while the
-        cursor was still travelling.  The scale is derived back out of the
-        cell, because it is the only size the painter is handed.
-        """
-        drag = self._tactile_resize
-        ratio = max(
-            abs(float(x) - drag["anchor_x"]) / drag["span_x"],
-            max(0.0, drag["anchor_y"] - float(y)) / drag["span_y"],
-        )
-        cell = int(round(drag["start_cell"] * ratio))
-        scale = float(np.clip(
-            tactile_scale_for_cell(cell, (self.canvas_h, self.canvas_w)),
-            TACTILE_SCALE_MIN, TACTILE_SCALE_MAX))
-        if scale == self.tactile_scale:
-            return
-        self.tactile_scale = scale
-        self._redraw_requested = True
-
-    def _on_mouse(self, event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            grip = self._tactile_grip_at(x, y)
-            if grip is not None:
-                # Claim the press: a resize must not also start a camera pan.
-                self._tactile_resize = grip
-                return
-        elif event == cv2.EVENT_MOUSEMOVE and self._tactile_resize is not None:
-            if flags & cv2.EVENT_FLAG_LBUTTON:
-                self._drag_tactile_resize(x, y)
-                return
-            # No button down: the release landed outside the canvas.
-            self._tactile_resize = None
-        elif event == cv2.EVENT_LBUTTONUP and self._tactile_resize is not None:
-            self._tactile_resize = None
-            return
-        super()._on_mouse(event, x, y, flags, param)
+        resize = getattr(self, "_tactile_resize", None)
+        if resize is not None:
+            return resize["layout"]
+        control = canvas.pressure_manual_control_canvas_rect(shape)
+        present = set(getattr(self, "present_sides", ()))
+        replay = getattr(self, "_replay_frame", None)
+        if replay is not None:
+            present.update(replay["sides"])
+        sides = tuple(side for side in ("left", "right") if not present or side in present)
+        return tactile_development_layout(tuple(shape[:2]), control_rect=control, sides=sides)
 
     def consume_selector_request(self) -> bool:
         requested = self.request_selector
@@ -1614,7 +1690,7 @@ class BimanualViewer(Live3DViewer):
 
     def _update_baseline_status(self) -> None:
         qcanvas = getattr(self, "_qcanvas", None)
-        if qcanvas is None:
+        if qcanvas is None or self._is_replaying():
             return
         qcanvas.set_baseline_status(self._baseline_status_text())
         # The collect button is left live even while a run is going: pressing
@@ -1675,23 +1751,11 @@ class BimanualViewer(Live3DViewer):
         self._ensure_force_baselines()
 
     def _draw_tactile(self, img):
-        ready={side:self.tactile_force_frames.get(side) is not None for side in ("left","right")}
-        if self.display_mode == "hand" and self._pressure_mappers:
-            camera=self._camera();mesh_slots=self._controlled_display_mesh_slots()
-            if self.pressure_display_mode == "tiles":
-                draw_pressure_tiles(img,camera,mesh_slots,self.tactile_force_frames,self._pressure_mappers,ready,newtons=True)
-            elif self.pressure_display_mode == "points":
-                draw_pressure_color_points(img,camera,mesh_slots,self.tactile_force_frames,self._pressure_mappers,ready,newtons=True)
+        panel, surface = self._tactile_choices()
+        inputs = self._viewport_tactile_inputs()
+        self._draw_tactile_surface(img, inputs, surface, newtons=True)
         self._draw_wrist_labels(img)
-        if self.tactile_panel_mode == "linear_matrix":
-            draw_bimanual_tactile_overlay(img,self.tactile_raw_frames,
-                threshold=self.tactile_threshold,scale=self.tactile_scale,
-                baseline_corrected=False,linear_fitted=True,
-                force_frames=self.tactile_force_frames,threshold_baselines=self.tactile_baseline)
-        elif self.tactile_panel_mode == "matrix":
-            corrected={side:bool(self.use_baseline and self.tactile_baseline.get(side) is not None) for side in ("left","right")}
-            draw_bimanual_tactile_overlay(img,self.tactile_frames,
-                threshold=self.tactile_threshold,scale=self.tactile_scale,baseline_corrected=corrected)
+        self._draw_tactile_matrix(img, inputs, panel, draw_bimanual_tactile_overlay)
 
     def _draw_wrist_labels(self, img):
         camera = self._camera()
@@ -2686,6 +2750,15 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
         remembered = remembered_calibration(bindings, serials.get(side))
         if remembered is not None:
             try:
+                recorded_serial = mismatched_calibration_serial(remembered, serials[side])
+                if recorded_serial is not None:
+                    notice = L(
+                        f"手套 {serials[side]} 绑定的 {remembered.name} 来自 {recorded_serial}。请手动选择标定文件。",
+                        f"Glove {serials[side]} is bound to {remembered.name}, recorded with "
+                        f"{recorded_serial}. Select a calibration file explicitly.")
+                    print(notice, file=sys.stderr)
+                    connection_notice = "\n".join(filter(None, (connection_notice, notice)))
+                    continue
                 open_pose_processor(side, remembered)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"{side}: remembered calibration unavailable: {exc}", file=sys.stderr)
@@ -2696,14 +2769,14 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                 f"(serial {serials[side]})")
 
     # Prompt for sides lacking a calibration; --select-calibration forces the
-    # picker for every connected side.  The picker's Refresh button re-detects
-    # USB presence, so a glove plugged in after startup can be bound here.
+    # picker for every connected side.  The picker itself offers a Calibrate
+    # button that switches to the calibration program (returning "calibrate").
     if not args.no_select_calibration and not args.no_display:
         pick_sides = tuple(
             side for side in present_sides
             if (args.left_calib if side == "left" else args.right_calib) is None)
-        if args.select_calibration:
-            # Explicit re-pick: re-offer the selector for every connected side.
+        if pick_sides or args.select_calibration:
+            # Include every connected side when entering the selector.
             pick_sides = tuple(present_sides)
         if not pick_sides and not present_sides:
             # No glove connected: still open the selector (with its Calibrate
@@ -2729,15 +2802,12 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                     refresh_status=recheck_connection,
                     calibrate_button=True,
                     connection_notice=connection_notice,
-                    allow_pressure_only=True)
+                    allow_pressure_only=True,
+                    device_serials=serials, binding_path=args.calibration_bindings)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[Calibration selection error] {exc}", file=sys.stderr)
                 return 2
             if selected == "calibrate":
-                # The selector's Calibrate button: this session is over, and
-                # ``main()`` runs the calibration program before re-opening the
-                # selector.  Without this the button's answer fell through as
-                # whatever came next and the app just quit.
                 return "calibrate"
             if selected is None:
                 print("Calibration selection cancelled.")
@@ -2757,11 +2827,20 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                     args.right_calib = picked
                 serial = serials.get(side)
                 if serial:
-                    save_calibration_binding(
-                        serial, picked, args.calibration_bindings)
-                    print(f"{side} calibration bound: {serial} -> {picked}")
-    calib_paths = resolve_calibration_paths(
-        args.calibration_dir, args.left_calib, args.right_calib, tuple(present_sides))
+                    try:
+                        if mismatched_calibration_serial(picked, serial) is None:
+                            save_calibration_binding(serial, picked, args.calibration_bindings)
+                            print(f"{side} calibration bound: {serial} -> {picked}")
+                    except (OSError, ValueError) as exc:
+                        print(f"[Calibration binding error] {exc}", file=sys.stderr)
+                        return 2
+    try:
+        calib_paths = resolve_calibration_paths(
+            args.calibration_dir, args.left_calib, args.right_calib, tuple(present_sides),
+            serials=serials)
+    except CalibrationError as exc:
+        print(f"[Calibration error] {exc}", file=sys.stderr)
+        return 2
 
     saved_display = load_bimanual_display_config(args.display_config)
     if saved_display is not None and not args.relearn_display_default:
@@ -3236,12 +3315,15 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
 
 def _run_calibration_session(args) -> int | str:
     """Run one calibration-GUI session; returns ``"done"`` or an exit code."""
-
     from gui import imu_calibration_gui
     calib_args = imu_calibration_gui._parse_args([])
     calib_args.registry = Path(args.registry)
-    calib_args.lang = args.lang
-    return imu_calibration_gui.run_calibration_session(calib_args)
+    calib_args.lang = get_lang()
+    calib_args.output_dir = args.calibration_dir
+    result = imu_calibration_gui.run_calibration_session(calib_args)
+    if result == "done":
+        args.calibration_dir = calib_args.output_dir
+    return result
 
 
 def main(argv=None):
@@ -3270,6 +3352,8 @@ def main(argv=None):
         if result == "calibrate":
             result = _run_calibration_session(args)
             if result == "done":
+                launch_args.calibration_dir = args.calibration_dir
+                launch_args.select_calibration = True
                 continue
             return result
         if result == "selector":

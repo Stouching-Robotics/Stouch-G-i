@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from common.errors import DeviceNotFoundError, StreamClosedError, StreamTimeoutError
 from common.i18n import L
-from gui import APP_VERSION
+from gui import versioned_window_title
 from gui.rendering.tactile import palm_out_column
 from glove_io.device_registry import link_kind_of, list_matching_ports, probe_link_sides
 
@@ -413,7 +413,7 @@ class PressureViewer(QDialog):
         self._return_to_selector = False
         self._closing_result = None
         self._shutdown_confirmed = False
-        self.setWindowTitle(L("仅看压力", "Pressure Viewer") + f" V{APP_VERSION}")
+        self.setWindowTitle(versioned_window_title(L("仅看压力", "Pressure Viewer")))
         self.resize(1100, 620)
         root = QVBoxLayout(self)
         controls = QHBoxLayout()

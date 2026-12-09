@@ -8,6 +8,8 @@ No solver, calibration, recording, threshold, or channel mapping lives here.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import cv2
 import numpy as np
 
@@ -176,7 +178,7 @@ def _card_size(cell: int) -> tuple[int, int]:
     return width, height
 
 
-def _card_fits(cell: int, frame_shape) -> bool:
+def _card_fits(cell: int, frame_shape, layout=None) -> bool:
     """Whether the two cards both stay on frame at this cell size.
 
     The cards sit in the lower corners, so the limit is that they fit side by
@@ -186,34 +188,40 @@ def _card_fits(cell: int, frame_shape) -> bool:
 
     height, width = frame_shape[:2]
     card_w, card_h = _card_size(cell)
-    return (2 * card_w + 2 * _CARD_EDGE_MARGIN + _CARD_CENTER_GAP <= width
-            and card_h + _CARD_BOTTOM_MARGIN + _CARD_TOP_MARGIN <= height)
+    count = len(layout["sides"]) if layout is not None else 2
+    bottom = layout["bottom_margin"] if layout is not None else _CARD_BOTTOM_MARGIN
+    return (count * card_w + 2 * _CARD_EDGE_MARGIN + (count - 1) * _CARD_CENTER_GAP <= width
+            and card_h + bottom + _CARD_TOP_MARGIN <= height)
 
 
-def _cell_for_scale(scale: float) -> int:
+def _cell_for_scale(scale: float, layout=None) -> int:
     """The cell size a scale asks for, before the frame gets a say."""
 
     shown_scale = min(max(float(scale), 0.1), 2.0)
-    return int(round(_CARD_CELL_AT_DEFAULT_SCALE * shown_scale / 0.6))
+    base = _CARD_CELL_AT_DEFAULT_SCALE if layout is None else layout["default_cell"]
+    return int(round(base * shown_scale / 0.6))
 
 
-def _scale_for_cell(cell: int) -> float:
+def _scale_for_cell(cell: int, layout=None) -> float:
     """The scale that draws the cards at ``cell`` -- ``_cell_for_scale`` inverted."""
 
-    return float(cell) * 0.6 / _CARD_CELL_AT_DEFAULT_SCALE
+    base = _CARD_CELL_AT_DEFAULT_SCALE if layout is None else layout["default_cell"]
+    return float(cell) * 0.6 / base
 
 
-def _card_cell(scale: float, frame_shape) -> int:
+def _card_cell(scale: float, frame_shape, layout=None) -> int:
     """Cell size in pixels for one card, clamped so both cards stay on frame."""
 
-    requested = _cell_for_scale(scale)
+    requested = _cell_for_scale(scale, layout)
+    if layout is not None:
+        requested = min(requested, layout["max_cell"])
     for cell in range(max(_CARD_CELL_MIN, requested), _CARD_CELL_MIN - 1, -1):
-        if _card_fits(cell, frame_shape):
+        if _card_fits(cell, frame_shape, layout):
             return cell
     return _CARD_CELL_MIN
 
 
-def tactile_cell_span(frame_shape) -> tuple[int, int]:
+def tactile_cell_span(frame_shape, layout=None) -> tuple[int, int]:
     """The smallest and largest cell size the cards can be drawn at here.
 
     Below the floor the per-cell numbers stop being legible, and above the
@@ -225,30 +233,82 @@ def tactile_cell_span(frame_shape) -> tuple[int, int]:
     height, width = frame_shape[:2]
     ceiling = min(width // _GRID_COLS, height // _GRID_ROWS)
     for cell in range(max(_CARD_CELL_MIN, ceiling), _CARD_CELL_MIN - 1, -1):
-        if _card_fits(cell, frame_shape):
+        if _card_fits(cell, frame_shape, layout):
             return _CARD_CELL_MIN, cell
     return _CARD_CELL_MIN, _CARD_CELL_MIN
 
 
-def tactile_cell_for_scale(scale: float, frame_shape) -> int:
+@lru_cache(maxsize=64)
+def tactile_development_layout(frame_shape, avoid_rect=None, control_rect=None,
+                               record_rect=None, sides=_SIDES):
+    """Place floating cards on the connected sides, preferring the lower corners."""
+    height, width = frame_shape[:2]
+    min_width, min_height = _card_size(_CARD_CELL_MIN)
+    max_width = max(min_width, int(width * (.40 if len(sides) == 2 else .49)))
+    max_height = max(min_height, int(height * .74))
+    obstacles = tuple(rect for rect in (avoid_rect, control_rect, record_rect) if rect)
+    fallback = None
+    layout = {"sides": sides, "bottom_margin": 26 if height < 500 else _CARD_BOTTOM_MARGIN}
+    default = round((24 if len(sides) == 2 else 27)
+                    * np.sqrt(min(width / 1280, height / 720)))
+    ceiling = min(max_width // _GRID_COLS, max_height // _GRID_ROWS)
+    for cell in range(max(ceiling, _CARD_CELL_MIN), _CARD_CELL_MIN - 1, -1):
+        card_w, card_h = _card_size(cell)
+        if (card_w > max_width or card_h > max_height
+                or not _card_fits(cell, frame_shape, layout)):
+            continue
+        selected = {}
+        total = 0
+        for side in sides:
+            choices = []
+            for anchor in ("bottom", "top"):
+                candidate = {**layout, side: anchor}
+                rect = _place_card(frame_shape, side, card_w, card_h, candidate)
+                grip = _grip_hit_rect(frame_shape, rect, side, candidate)
+                score = sum(_overlap(rect, obstacle) + _overlap(grip, obstacle)
+                            for obstacle in obstacles)
+                choices.append((score, anchor))
+            score, anchor = min(choices, key=lambda item: item[0])
+            selected[side] = anchor
+            total += score
+        default_ceiling = cell - 1 if width < 950 and len(sides) == 2 else cell
+        result = {**layout, **selected, "max_cell": cell,
+                  "default_cell": max(_CARD_CELL_MIN, min(default, default_ceiling))}
+        if not total:
+            return result
+        if fallback is None or total < fallback[0]:
+            fallback = (total, result)
+    return fallback[1] if fallback else {
+        **layout, "left": "bottom", "right": "bottom", "max_cell": _CARD_CELL_MIN,
+        "default_cell": _CARD_CELL_MIN}
+
+
+def _overlap(rect, other):
+    return (max(0, min(rect[2], other[2]) - max(rect[0], other[0]))
+            * max(0, min(rect[3], other[3]) - max(rect[1], other[1])))
+
+
+def tactile_cell_for_scale(scale: float, frame_shape, layout=None) -> int:
     """The cell size the cards are drawn at for ``scale`` on this frame."""
 
-    return _card_cell(scale, frame_shape)
+    return _card_cell(scale, frame_shape, layout)
 
 
-def tactile_scale_for_cell(cell: int, frame_shape) -> float:
+def tactile_scale_for_cell(cell: int, frame_shape, layout=None) -> float:
     """The ``scale`` that draws the cards at ``cell``, held to what fits.
 
     ``scale`` is the only size the rest of the viewer carries, so a resize
     that wants a particular cell size has to express it as one.
     """
 
-    smallest, largest = tactile_cell_span(frame_shape)
-    return _scale_for_cell(min(max(int(cell), smallest), largest))
+    smallest, largest = tactile_cell_span(frame_shape, layout)
+    if layout is not None:
+        largest = min(largest, layout["max_cell"])
+    return _scale_for_cell(min(max(int(cell), smallest), largest), layout)
 
 
 def _place_card(
-        frame_shape, side: str, card_w: int, card_h: int
+        frame_shape, side: str, card_w: int, card_h: int, layout=None
 ) -> tuple[int, int, int, int]:
     """Where a card of this size lands: ``(x0, y0, x1, y1)`` in frame pixels.
 
@@ -259,11 +319,14 @@ def _place_card(
     height, width = frame_shape[:2]
     x0 = (_CARD_EDGE_MARGIN if side == "left"
           else width - card_w - _CARD_EDGE_MARGIN)
-    y0 = height - _CARD_BOTTOM_MARGIN - card_h
+    bottom = layout["bottom_margin"] if layout is not None else _CARD_BOTTOM_MARGIN
+    y0 = (min(104, max(8, height - card_h - 8))
+          if layout is not None and layout.get(side) == "top"
+          else height - bottom - card_h)
     return x0, y0, x0 + card_w, y0 + card_h
 
 
-def _grip_rect(card_rect, side: str) -> tuple[int, int, int, int]:
+def _grip_rect(card_rect, side: str, layout=None) -> tuple[int, int, int, int]:
     """The resize handle's box, beside a card's inner top corner.
 
     "Inner" is the corner facing the middle of the frame -- the left card's
@@ -273,7 +336,9 @@ def _grip_rect(card_rect, side: str) -> tuple[int, int, int, int]:
     reading, and the rest of the header is labels.
     """
 
-    x0, y0, x1, _ = card_rect
+    x0, y0, x1, y1 = card_rect
+    if layout is not None and layout.get(side) == "top":
+        y0 = y1 - _CARD_GRIP
     left = (x1 + _CARD_GRIP_GAP if side == "left"
             else x0 - _CARD_GRIP_GAP - _CARD_GRIP)
     return left, y0, left + _CARD_GRIP, y0 + _CARD_GRIP
@@ -294,7 +359,7 @@ def _drawable_sides(tactile_frames) -> tuple[str, ...]:
 
 
 def tactile_card_rects(
-        frame_shape, tactile_frames, scale: float
+        frame_shape, tactile_frames, scale: float, layout=None
 ) -> dict[str, tuple[int, int, int, int]]:
     """The box each card occupies right now, keyed by side.
 
@@ -303,16 +368,29 @@ def tactile_card_rects(
     drawn gets no entry: there is nothing on screen there.
     """
 
-    cell = _card_cell(scale, frame_shape)
+    cell = _card_cell(scale, frame_shape, layout)
     card_w, card_h = _card_size(cell)
     return {
-        side: _place_card(frame_shape, side, card_w, card_h)
-        for side in _drawable_sides(tactile_frames)
+        side: _place_card(frame_shape, side, card_w, card_h, layout)
+        for side in _visible_card_sides(tactile_frames, layout)
     }
 
 
+def tactile_connected_card_rects(frame_shape, scale, layout):
+    """Card positions for connected hands, independent of pressure scan timing."""
+    cell = _card_cell(scale, frame_shape, layout)
+    card_w, card_h = _card_size(cell)
+    return {side: _place_card(frame_shape, side, card_w, card_h, layout)
+            for side in layout["sides"]}
+
+
+def _visible_card_sides(tactile_frames, layout):
+    return tuple(side for side in _drawable_sides(tactile_frames)
+                 if layout is None or side in layout["sides"])
+
+
 def tactile_grip_rects(
-        frame_shape, tactile_frames, scale: float
+        frame_shape, tactile_frames, scale: float, layout=None
 ) -> dict[str, tuple[int, int, int, int]]:
     """The resize handles on screen right now, keyed by side.
 
@@ -320,27 +398,35 @@ def tactile_grip_rects(
     ``_CARD_GRIP_SLOP`` so the cursor does not have to land on the last pixel.
     """
 
-    # Rect coordinates are inclusive at both ends, so the left handle's reach
-    # stops one pixel short of the middle and the right one begins on it.
-    midpoint = frame_shape[1] // 2
-    handles = {}
-    for side, card_rect in tactile_card_rects(
-            frame_shape, tactile_frames, scale).items():
-        x0, y0, x1, y1 = _grip_rect(card_rect, side)
-        hit = [x0 - _CARD_GRIP_SLOP, y0 - _CARD_GRIP_SLOP,
-               x1 + _CARD_GRIP_SLOP, y1 + _CARD_GRIP_SLOP]
-        # The hit box may reach past the painted square, but not across the
-        # middle of the frame: at the largest card size the two would
-        # otherwise overlap, and a press has to land on one handle, not two.
-        if side == "left":
-            hit[2] = min(hit[2], midpoint - 1)
-        else:
-            hit[0] = max(hit[0], midpoint)
-        handles[side] = tuple(hit)
-    return handles
+    cards = tactile_card_rects(frame_shape, tactile_frames, scale, layout)
+    return tactile_grip_hit_rects(frame_shape, cards, layout)
 
 
-def _draw_resize_grip(img: np.ndarray, side: str, card_rect) -> None:
+def tactile_grip_hit_rects(frame_shape, cards, layout):
+    return {side: _grip_hit_rect(frame_shape, card_rect, side, layout)
+            for side, card_rect in cards.items()}
+
+
+def _grip_hit_rect(frame_shape, card_rect, side, layout):
+    height, width = frame_shape[:2]
+    x0, y0, x1, y1 = _grip_rect(card_rect, side, layout)
+    left, right = x0 - _CARD_GRIP_SLOP, x1 + _CARD_GRIP_SLOP + 1
+    # The click target stays out of the card and only splits at the midpoint
+    # when there can be a second grip on the other side.
+    pair = layout is None or len(layout["sides"]) == 2
+    if side == "left":
+        left = max(left, card_rect[2])
+        if pair:
+            right = min(right, width // 2)
+    else:
+        right = min(right, card_rect[0])
+        if pair:
+            left = max(left, width // 2)
+    return (max(0, left), max(0, y0 - _CARD_GRIP_SLOP),
+            min(width, right), min(height, y1 + _CARD_GRIP_SLOP + 1))
+
+
+def _draw_resize_grip(img: np.ndarray, side: str, card_rect, layout=None) -> None:
     """Paint the drag handle into a card's inner top corner.
 
     A double-headed diagonal, aimed the way the corner actually travels: the
@@ -348,7 +434,7 @@ def _draw_resize_grip(img: np.ndarray, side: str, card_rect) -> None:
     and up.
     """
 
-    x0, y0, x1, y1 = _grip_rect(card_rect, side)
+    x0, y0, x1, y1 = _grip_rect(card_rect, side, layout)
     accent = (240, 201, 76) if side == "left" else (84, 180, 255)
     cv2.rectangle(img, (x0, y0), (x1, y1), (38, 31, 26), -1)
     cv2.rectangle(img, (x0, y0), (x1, y1), accent, 1, cv2.LINE_AA)
@@ -356,6 +442,9 @@ def _draw_resize_grip(img: np.ndarray, side: str, card_rect) -> None:
         near, far = (x0 + 5, y1 - 5), (x1 - 5, y0 + 5)
     else:
         near, far = (x1 - 5, y1 - 5), (x0 + 5, y0 + 5)
+    if layout is not None and layout.get(side) == "top":
+        near = (near[0], y0 + 5)
+        far = (far[0], y1 - 5)
     middle = ((near[0] + far[0]) // 2, (near[1] + far[1]) // 2)
     cv2.arrowedLine(img, middle, far, accent, 1, cv2.LINE_AA, tipLength=0.4)
     cv2.arrowedLine(img, middle, near, accent, 1, cv2.LINE_AA, tipLength=0.4)
@@ -499,18 +588,20 @@ def _text_metrics(
     (width, height), _ = cv2.getTextSize(label, _GLYPH_FONT, scale, 1)
     if width > available:
         scale *= available / float(width)
+        # Condense the cached tile if needed to keep compact digits readable.
+        scale = max(scale, min(.32, scale * 1.45))
         (width, height), _ = cv2.getTextSize(label, _GLYPH_FONT, scale, 1)
-    measured = (scale, width, height)
+    measured = (scale, min(width, available), height)
     _remember(_TEXT_METRICS, _TEXT_METRICS_MAX, key, measured)
     return measured
 
 
-def _digit_tile(text: str, scale: float, bg, fg, shadow):
+def _digit_tile(text: str, scale: float, bg, fg, shadow, fitted_width: int):
     """Return a cached ``(tile, ox, oy)``: a small AA-rendered digit baked onto
     its solid cell background, plus the putText origin ``(ox, oy)`` inside the
     tile.  Baking the background lets the caller blit with a plain uint8 copy
     instead of a per-pixel alpha composite."""
-    key = (text, round(float(scale), 4),
+    key = (text, round(float(scale), 4), fitted_width,
            tuple(int(c) for c in bg),
            tuple(int(c) for c in fg),
            tuple(int(c) for c in shadow))
@@ -525,6 +616,9 @@ def _digit_tile(text: str, scale: float, bg, fg, shadow):
     cv2.putText(tile, text, (ox + 1, oy + 1), _GLYPH_FONT, scale,
                 shadow, 1, cv2.LINE_AA)
     cv2.putText(tile, text, (ox, oy), _GLYPH_FONT, scale, fg, 1, cv2.LINE_AA)
+    if width > fitted_width:
+        tile = cv2.resize(tile, (fitted_width + 2 * pad, tile.shape[0]),
+                          interpolation=cv2.INTER_AREA)
     sprite = (tile, ox, oy)
     _remember(_GLYPH_TILE_CACHE, _GLYPH_TILE_CACHE_MAX, key, sprite)
     return sprite
@@ -591,7 +685,7 @@ def _draw_cell_values(
                 )
                 contrast[bg] = glyph_colors
             foreground, shadow = glyph_colors
-            sprite = _digit_tile(label, scale, bg, foreground, shadow)
+            sprite = _digit_tile(label, scale, bg, foreground, shadow, width)
             _blit_tile(card, sprite, origin_x, origin_y)
 
 
@@ -790,7 +884,8 @@ def draw_bimanual_tactile_overlay(
         linear_fitted: bool = False,
         linear_fit_params: dict[str, dict] | None = None,
         force_frames: dict[str, np.ndarray | None] | None = None,
-        threshold_baselines: dict[str, np.ndarray | None] | None = None) -> np.ndarray:
+        threshold_baselines: dict[str, np.ndarray | None] | None = None,
+        layout=None) -> np.ndarray:
     """Draw compact active-region pressure cards on a 1280x720 BGR frame.
 
     ``baseline_corrected`` selects the fixed colour scale: the corrected
@@ -810,7 +905,7 @@ def draw_bimanual_tactile_overlay(
             return _PRESSURE_BANDS_FORCE_N
         return _PRESSURE_BANDS_CORRECTED if corrected else _PRESSURE_BANDS_RAW
 
-    for side in _drawable_sides(tactile_frames):
+    for side in _visible_card_sides(tactile_frames, layout):
         bands = bands_for(side)
         corrected = (
             bool(baseline_corrected.get(side, False))
@@ -849,7 +944,7 @@ def draw_bimanual_tactile_overlay(
         # The cell size depends on the frame as well as on the scale, so the
         # frame shape joins the cache key: the same scale on a smaller canvas
         # would otherwise reuse a card too wide for it.
-        cell = _card_cell(scale, img.shape)
+        cell = _card_cell(scale, img.shape, layout)
         calibration = (None if linear_fit_params is None
                        else linear_fit_params.get(side))
         cache_key = (side, frame.tobytes(), float(threshold), cell,
@@ -862,13 +957,13 @@ def draw_bimanual_tactile_overlay(
         card, mask = cached
 
         card_h, card_w = card.shape[:2]
-        card_rect = _place_card(img.shape, side, card_w, card_h)
+        card_rect = _place_card(img.shape, side, card_w, card_h, layout)
         x0, y0, _, _ = card_rect
         roi = img[y0:y0 + card_h, x0:x0 + card_w]
         # The reference uses opaque navy panels. OpenCV's masked copy keeps the
         # rounded corners while avoiding two full-frame float conversions.
         cv2.copyTo(card, mask, roi)
-        _draw_resize_grip(img, side, card_rect)
+        _draw_resize_grip(img, side, card_rect, layout)
     return img
 
 

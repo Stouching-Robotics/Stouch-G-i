@@ -91,3 +91,13 @@ def remembered_calibration(
     if not calib.is_absolute():
         calib = PROJECT_ROOT / calib
     return calib if calib.is_file() else None
+
+
+def mismatched_calibration_serial(path: Path, connected_serial: str) -> str | None:
+    """Identify a remembered profile from a different glove; legacy files may omit the ID."""
+    with path.open(encoding="utf-8-sig") as stream:
+        payload = json.load(stream)
+    recorded = payload.get("usb_serial") if isinstance(payload, dict) else None
+    if isinstance(recorded, str) and recorded.strip() and recorded.strip().upper() != connected_serial.strip().upper():
+        return recorded.strip()
+    return None

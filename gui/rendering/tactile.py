@@ -42,6 +42,14 @@ FINGER_CELL = 16
 GAP = 15
 
 
+def fit_tactile_hand_scale(canvas_shape, requested: float, count: int = 1) -> float:
+    """Keep the legacy hand-shaped cards inside narrow live canvases."""
+    height, width = canvas_shape[:2]
+    available_width = max(1, width - 24 - 24 * (count - 1))
+    return min(requested, available_width / (count * HAND_W),
+               max(1, height - 72) / HAND_H)
+
+
 def palm_out_column(column: int, width: int) -> int:
     """Map between the old matrix column and the palm-out display column."""
     return width - 1 - column

@@ -42,6 +42,19 @@ _FIST_STATIC_DIR = BUNDLE_ROOT / "assets" / "calibration_previews"
 _REFERENCE_VERSION = "v2_0_8"
 _REFERENCE_DIR = _FIST_STATIC_DIR / _REFERENCE_VERSION
 _CONTACT_NAMES = ("index", "middle", "ring", "little")
+
+
+def _read_image(path: Path) -> np.ndarray | None:
+    """Read a BGR image using Python's Unicode-aware filesystem access."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data:
+        return None
+    return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
 # Fist preview: four-finger flexion expressed as anatomy-aligned Euler angles
 # (twist X, spread Y, bend Z in degrees, MANO pose order 0..12; thumb 13..15
 # stays relaxed).  The angles are converted to MANO rotvecs through
@@ -340,7 +353,7 @@ class CalibrationPosePreview:
             raise FileNotFoundError(
                 f"missing frozen calibration reference: {path}. "
                 "Regenerate it with: python tools/freeze_calibration_references.py")
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        image = _read_image(path)
         if image is None:
             raise ValueError(
                 f"cannot decode frozen calibration reference: {path}")
@@ -655,7 +668,7 @@ class CalibrationPosePreview:
     def _static_fist_image(self, side: str) -> np.ndarray | None:
         """Load the approved fist demo image for one side (BGR 660x300)."""
         path = _FIST_STATIC_DIR / f"fist_{side}.png"
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        image = _read_image(path)
         if image is None:
             return None
         if image.shape[:2] != (PREVIEW_HEIGHT, PREVIEW_WIDTH):

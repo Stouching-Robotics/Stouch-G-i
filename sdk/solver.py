@@ -8,6 +8,7 @@ from threading import RLock
 
 import numpy as np
 
+import sdk
 from algorithm.solver import HandSolverEngine as _Engine
 from common.types import KeypointFrame, RawImuFrame, SolvedHandFrame
 
@@ -17,8 +18,11 @@ class HandSolver:
 
     def __init__(self, side: str, calibration: Path | str,
                  geometry: Path | str | None = None):
-        self._impl = (_Engine(side, calibration, geometry)
-                      if geometry is not None else _Engine(side, calibration))
+        fist_diagnostics = getattr(sdk, "_MANO_FIST_DIAGNOSTICS", False)
+        if geometry is None:
+            self._impl = _Engine(side, calibration, fist_diagnostics=fist_diagnostics)
+        else:
+            self._impl = _Engine(side, calibration, geometry, fist_diagnostics=fist_diagnostics)
         self._stream_lock = RLock()
         self._connection = (None, None)
 
@@ -71,12 +75,20 @@ class HandSolver:
 
     def solve(self, imu_xyzw: np.ndarray,
               valid_mask: np.ndarray | None = None) -> SolvedHandFrame:
-        """Solve logical, axis-corrected IMUs in reference sensor order."""
+        """Solve logical, axis-corrected IMUs in reference sensor order.
+
+        In the development SDK, status details carry ``fist_max_error_mm``,
+        the maximum wrist-local fingertip error before display corrections.
+        """
         with self._stream_lock:
             return self._impl.solve(imu_xyzw, valid_mask)
 
     def process(self, frame: RawImuFrame) -> KeypointFrame:
-        """Solve one physical IMU frame into 21 wrist-relative keypoints in metres."""
+        """Solve one physical IMU frame into 21 wrist-relative keypoints in metres.
+
+        The development fist error is ``None`` during warmup or when this
+        packet lacks an accepted observation for any IMU.
+        """
 
         with self._stream_lock:
             connection = (getattr(frame, "_stream_id", None),
