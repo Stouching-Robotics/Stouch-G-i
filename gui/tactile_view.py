@@ -44,13 +44,11 @@ class TactileInputs:
                     raw[side], side, calibration, baseline=baseline)
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
-            if calibration is None:
-                sources[side] = "default"
-                baselines[side] = np.full((16, 16), RAW_ADC_ZERO, dtype=np.float32)
-            else:
-                sources[side] = "recorded"
-                if baseline is not None:
-                    baselines[side] = np.asarray(baseline, dtype=np.float32)
+            sources[side] = "default" if calibration is None else "recorded"
+            # The ADC threshold needs an unloaded zero even for compact fits,
+            # whose own N conversion operates on the raw ADC counts.
+            baselines[side] = (np.full((16, 16), RAW_ADC_ZERO, dtype=np.float32)
+                               if baseline is None else np.asarray(baseline, dtype=np.float32))
         return cls(adc, raw, force, corrected, baselines, sources)
 
     def force_source_labels(self, sides):

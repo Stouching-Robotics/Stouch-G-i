@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock
 import time
 
 import numpy as np
 
-from common.errors import DeviceBindingError, StreamClosedError, StreamTimeoutError
+from common.errors import StreamClosedError, StreamTimeoutError
 from common.types import _side
 from sdk.force import ForceCalibrationResult, _ForceCalibrationSession, _force_for_scan
 from sdk.transport import (
@@ -63,8 +63,6 @@ class PressureMonitor(_ForceCalibrationSession):
         self._tactile = None
         self._link = None
         self._last_scan = None
-        self._parameter_worker = None
-        self._probed_connection_id = None
         self._init_force_state()
 
     @property
@@ -117,19 +115,14 @@ class PressureMonitor(_ForceCalibrationSession):
             self._started = False
             self._stop.set()
             self._last_scan = None
-            self._probed_connection_id = None
             self._sync_force_connection()
             stream = self._stream
-            parameter_worker = self._parameter_worker
 
         if stream is not None:
             stream.stop()
-        if parameter_worker is not None:
-            parameter_worker.join(timeout=3.0)
-            if parameter_worker.is_alive():
-                raise StreamClosedError("pressure parameter worker did not stop")
+        self._join_force_parameter_read()
         with self._lock:
-            self._stream = self._tactile = self._link = self._parameter_worker = None
+            self._stream = self._tactile = self._link = None
 
     def close(self) -> None:
         """Stop this monitor or raise while ownership is retained for a retry."""
@@ -145,28 +138,9 @@ class PressureMonitor(_ForceCalibrationSession):
     def _check_side(self, firmware: str | None) -> None:
         check_frame_side(self.side, self._link, firmware)
 
-    def _read_parameters(self, timeout_s, *, connection_id=None) -> ForceCalibrationResult:
-        try:
-            return self._read_force_calibration(
-                timeout_s, expected_connection_id=connection_id, validate_side=self._check_side)
-        except DeviceBindingError as exc:
-            return ForceCalibrationResult(False, error=str(exc), status="invalid")
-
     def read_force_calibration(self, *, timeout_s=5.0) -> ForceCalibrationResult:
         """Read parameters explicitly on the pressure port; call from a worker."""
-        return self._read_parameters(timeout_s)
-
-    def _start_parameter_read(self, connection_id: str) -> None:
-        if (self._has_legacy_force_reference()
-                or self._force_state["source"] != "unavailable"
-                or self._probed_connection_id == connection_id
-                or (self._parameter_worker is not None and self._parameter_worker.is_alive())):
-            return
-        self._probed_connection_id = connection_id
-        self._parameter_worker = Thread(
-            target=self._read_parameters, kwargs={"timeout_s": 5.0, "connection_id": connection_id},
-            name=f"PressureParameters-{self.side}", daemon=True)
-        self._parameter_worker.start()
+        return self._read_force_calibration(timeout_s, validate_side=self._check_side)
 
     def _make_frame(self, sample, firmware: str, *, fresh: bool) -> PressureFrame:
         state = self._force_snapshot()
@@ -202,7 +176,7 @@ class PressureMonitor(_ForceCalibrationSession):
                             firmware = sample._wire_firmware_version
                             self._check_side(firmware)
                             self._last_scan = (connection_id, sample, firmware)
-                            self._start_parameter_read(connection_id)
+                            self._start_force_parameter_read(validate_side=self._check_side)
                             return self._make_frame(sample, firmware, fresh=True)
 
             wait = 0.01 if deadline is None else min(0.01, deadline - time.monotonic())

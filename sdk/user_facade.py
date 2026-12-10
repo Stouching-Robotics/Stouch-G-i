@@ -123,6 +123,7 @@ class UserBimanualFrame:
 def restrict(frame: HandFrame, *, repeated: bool = False) -> UserHandFrame:
     """Copy one solved pose and the tactile scan attached to that frame."""
     source = getattr(frame, "force_source", "unavailable")
+    # reference 是 SDK 用默认参数算出的有效力值；用户接口必须透传，否则缺参手套会整屏显示 --。
     force = (getattr(frame, "force_n", None)
              if source in ("device", "reference")
              and getattr(frame, "force_status", "unread") == "ready" else None)

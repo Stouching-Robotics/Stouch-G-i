@@ -1,6 +1,6 @@
 # Stouch G-i 手套 SDK
 
-发行包 **2.3.12** · Python SDK **2.5.12** · 上位机 **2.2.13**。本仓库根目录对应用户发行包的 `src/`，包含 Python SDK、上位机源码、示例、MANO/HAND2mm 手模和配套 PyArmor 运行时。
+发行包 **2.3.13** · Python SDK **2.5.13** · 上位机 **2.2.14**。本仓库根目录对应用户发行包的 `src/`，包含 Python SDK、上位机源码、示例、MANO/HAND2mm 手模和配套 PyArmor 运行时。
 
 ## 安装和离线验证
 
@@ -31,6 +31,6 @@ Windows 在虚拟环境中运行 `python main.py` 可进入上位机。兼容旧
 - 姿态后处理使用 `sdk.open_pose_processor("right", calibration)`。对同一只手按采集顺序调用 `process(raw)`，通过 `KeypointFrame.joints_m` 读取腕部相对的 21 个米制关键点。
 - 同时需要姿态和触觉的应用可使用 `sdk.open_glove()` 或 `sdk.open_bimanual()`，从实时帧读取 `joints_raw_m`、`joints_smoothed_m`、`tactile_adc` 和 `force_n`。实时连接和姿态处理器均可用 `mesh_vertices_m` 读取最新网格。原始采集、协议、压力与力值换算、佩戴标定及压力标定提供可读 Python 源码。MANO/HAND2mm 姿态后处理模块使用 PyArmor 保护，运行时随包提供。
 
-G-i 2.0.6 的普通读取随可用压力扫描返回参考 N，`force_source` 为 `reference`。设备差分参数需要当前连接的实测空载基线。绝对力值精度需用已知载荷验证。
+所有固件共用压力参数回退。设备参数缺失或格式不兼容时，SDK 按五指和手掌的默认斜率换算牛顿值，帧的 `force_source` 为 `reference`。手动空载基线优先，未采集时使用 ADC 2048。有效设备参数的来源为 `device`。设备差分参数需要当前连接的实测空载基线。绝对力值精度需用已知载荷验证。
 
 [原始采集与异步处理示例](examples/raw_imu.py) · [骨架与网格示例](examples/mano_pose.py)

@@ -108,6 +108,7 @@ from sdk.device import (  # noqa: E402
     link_kind_of, list_matching_ports, reboot_bluetooth_dongle, set_glove_serial,
 )
 from sdk.calibration import CalibrationProfileCatalog, find_latest_hand2mm_calibration  # noqa: E402
+from sdk.force import RAW_ADC_ZERO  # noqa: E402
 from sdk import (  # noqa: E402
     CalibrationError, DeviceNotFoundError, StreamTimeoutError,
     display_firmware_version, firmware_real_version, get_version, open_glove,
@@ -527,7 +528,7 @@ def _sdk_force_payload(frame):
     source = str(getattr(frame, "force_source", "unavailable"))
     values = getattr(frame, "force_n", None)
     force = (np.asarray(values, np.float32).reshape(16, 16).copy()
-             if values is not None and status == "ready" and source == "device"
+             if values is not None and status == "ready" and source in ("device", "reference")
              else None)
     return {"force_n": force, "force_source": source,
             "force_status": status,
@@ -690,6 +691,7 @@ class BimanualViewer(Live3DViewer):
         self.tactile_baseline = {"left": None, "right": None}
         self.use_baseline = False
         self._baseline_collecting = False
+        self._manual_baseline_pending = set()
         self._baseline_buffer = {"left": [], "right": []}
         self._baseline_done = {"left": False, "right": False}
         # The hands a running collection is for: both when both are connected,
@@ -942,6 +944,15 @@ class BimanualViewer(Live3DViewer):
                     "或插到不同 USB 控制器",
                     "Dual Bluetooth receiver interference detected: separate "
                     "the dongles or use different USB controllers"))
+        if self._force_output_requested():
+            for side in self.present_sides:
+                if self.tactile_force_frames.get(side) is None:
+                    continue
+                source = self.force_sources[side]
+                label = (L("SDK 默认参考参数", "SDK reference") if source == "reference"
+                         else L("设备拟合参数", "Device calibration"))
+                hand = L("左手", "LEFT") if side == "left" else L("右手", "RIGHT")
+                lines.append(f"{hand}: {label}")
         if self._dongle_reboot_status:
             lines.append(
                 L("Dongle: ", "Dongle: ") + self._dongle_reboot_status)
@@ -1423,8 +1434,13 @@ class BimanualViewer(Live3DViewer):
             side: bool(self.use_baseline and self.tactile_baseline.get(side) is not None)
             for side in ("left", "right")
         }
+        baselines = self.tactile_baseline.copy()
+        for side, force in self.tactile_force_frames.items():
+            if (force is not None and self.force_sources[side] == "reference"
+                    and self._force_baseline_ids[side] is None):
+                baselines[side] = np.full((16, 16), RAW_ADC_ZERO, np.float32)
         return TactileInputs(self.tactile_frames, self.tactile_raw_frames,
-                             self.tactile_force_frames, corrected, self.tactile_baseline)
+                             self.tactile_force_frames, corrected, baselines)
 
     def _resizable_tactile_frames(self):
         return self._tactile_card_frames(self._viewport_tactile_inputs(), self._tactile_choices()[0])
@@ -1449,21 +1465,29 @@ class BimanualViewer(Live3DViewer):
         self.request_selector = False
         return requested
 
+    def set_tactile_snapshot(self, side, snapshots):
+        snapshot = snapshots[side]
+        self.set_tactile_side(
+            side, None, raw=_snap_adc_or_none(snapshots, side),
+            force_n=_snap_force_or_none(snapshots, side),
+            force_source=snapshot["force_source"],
+            force_status=snapshot["force_status"], force_error=snapshot["force_error"],
+            tactile_fresh=snapshot["force_fresh"], tactile_scan=snapshot["tactile_scan"],
+            force_connection_id=snapshot["force_connection_id"],
+            force_baseline_id=snapshot["force_baseline_id"])
+
     def set_tactile_side(self, side, processed, raw=None, stamps=None,
                          force_n=None, force_status="unread", force_error="",
                          tactile_fresh=True, tactile_scan=None,
-                         force_connection_id=None, force_baseline_id=None):
-        # The overlay is driven by the raw ADC map so the baseline toggle can
-        # switch between raw and baseline-corrected display (glove-test style);
-        # the force curves use ``processed`` so their zero level and denoising
-        # remain stable regardless of the pressure-map display mode.
+                         force_connection_id=None, force_baseline_id=None,
+                         force_source="unavailable"):
         raw16 = (None if raw is None else
                  np.asarray(raw, np.float32).reshape(16, 16))
         self._set_force_connection(side, force_connection_id)
-        if (self._force_output_requested() and not self._baseline_collecting
-                and self._force_baseline_missing(side)
-                and raw16 is not None and force_connection_id is not None):
-            self._start_baseline_collection(sides=(side,))
+        if raw16 is not None:
+            self.force_sources[side] = force_source
+            if force_source != "device" and side not in self._manual_baseline_pending:
+                self._pause_baseline_side(side)
         if tactile_scan is not None:
             tactile_fresh = (raw16 is not None and
                              self._tactile_scans_consumed.get(side) != tactile_scan)
@@ -1471,14 +1495,29 @@ class BimanualViewer(Live3DViewer):
                 self._tactile_scans_consumed[side] = tactile_scan
         self.tactile_raw_frames[side] = raw16
         self.tactile_calibrating_sides[side] = raw16 is None
+        manual = side in self._manual_baseline_pending
+        automatic = self._force_output_requested() and self._force_baseline_missing(side)
+        if (raw16 is not None and force_connection_id is not None
+                and ((manual and tactile_fresh) or automatic)):
+            if not self._baseline_collecting:
+                self._start_baseline_collection(sides=(side,))
+            elif side not in self._baseline_sides:
+                self._add_baseline_side(side)
         if (tactile_fresh and self._baseline_collecting and raw16 is not None
-                and force_connection_id is not None):
+                and force_connection_id is not None and (manual or force_source == "device")):
             self._baseline_sample(side, raw16)
-        baseline_matches = (force_baseline_id is not None
-                            and force_baseline_id == self._force_baseline_ids[side])
+        # The SDK reference baseline has no measured ID. An explicit
+        # collection for this hand blocks it until the new baseline arrives.
+        using_reference_baseline = (force_source == "reference"
+                                    and side not in self._manual_baseline_pending)
+        baseline_matches = (
+            force_connection_id is not None
+            and force_baseline_id == self._force_baseline_ids[side]
+            and (force_baseline_id is not None or using_reference_baseline))
         self.tactile_force_frames[side] = (
             np.asarray(force_n, np.float32).reshape(16, 16).copy()
-            if force_n is not None and force_status == "ready" and baseline_matches
+            if force_n is not None and force_source in ("device", "reference")
+            and force_status == "ready" and baseline_matches
             else None)
         self.force_statuses[side] = (
             "no_baseline" if force_status == "ready" and not baseline_matches
@@ -1491,8 +1530,6 @@ class BimanualViewer(Live3DViewer):
         # happened.  Only ``--link-diag`` sends it at all.
         self.tactile_stamps[side] = stamps
         self._tactile_stamps_pending[side] = bool(stamps)
-        if tactile_fresh:
-            pass  # User edition has no force-history recorder.
         # No _redraw_requested here: the pressure stream bumps faster than the
         # display gate and forcing a redraw per bump made the draw rate track
         # the sensor rate instead of the gate (visible as jitter while moving).
@@ -1505,17 +1542,15 @@ class BimanualViewer(Live3DViewer):
         if connection_id is not None:
             self._force_refresh_needed.add(side)
         self._force_baseline_ids[side] = None
+        self.force_sources[side] = "unavailable"
         self._pending_force_baselines.pop(side, None)
         self.tactile_baseline[side] = None
         self.tactile_force_frames[side] = None
+        if self._baseline_buffer[side]:
+            self._pause_baseline_side(side)
         self._baseline_buffer[side] = []
         self._baseline_done[side] = False
         self._tactile_scans_consumed[side] = None
-        if connection_id is not None and self._force_output_requested():
-            if not self._baseline_collecting:
-                self._start_baseline_collection(sides=(side,))
-            elif side not in self._baseline_sides:
-                self._baseline_sides += (side,)
 
     def _queue_force_baseline(self, side, baseline):
         """Schedule a host-only update on the existing serialised worker."""
@@ -1567,18 +1602,7 @@ class BimanualViewer(Live3DViewer):
         self._qcanvas.set_raw_imu_visible(self.tactile_panel_mode == "raw_imu")
         self._qcanvas.set_baseline_controls_visible(
             self.tactile_panel_mode in {"matrix", "linear_matrix"})
-        if self._force_output_requested():
-            missing = tuple(side for side in self.present_sides
-                            if self._force_baseline_missing(side))
-            if missing and not self._baseline_collecting:
-                self._start_baseline_collection(sides=missing)
-            elif missing:
-                for side in missing:
-                    if side not in self._baseline_sides:
-                        self._baseline_sides += (side,)
-                        self._baseline_buffer[side] = []
-                        self._baseline_done[side] = False
-                        self._queue_force_baseline(side, None)
+        self._ensure_force_baselines()
         if hasattr(self,"_tactile_threshold_row"):
             self._tactile_threshold_row.setVisible(
                 self.tactile_panel_mode in {"matrix", "linear_matrix"})
@@ -1633,12 +1657,28 @@ class BimanualViewer(Live3DViewer):
                    tuple(side for side in ("left", "right")
                          if side in self.present_sides))
         self._baseline_sides = targets or ("left", "right")
+        if sides is None:
+            self._manual_baseline_pending = set(self._baseline_sides)
         self._baseline_buffer = {"left": [], "right": []}
         self._baseline_done = {side: side not in self._baseline_sides
                                for side in ("left", "right")}
         for side in self._baseline_sides:
             self._queue_force_baseline(side, None)
         self._update_baseline_status()
+
+    def _add_baseline_side(self, side):
+        self._baseline_sides += (side,)
+        self._baseline_buffer[side] = []
+        self._baseline_done[side] = False
+        self._queue_force_baseline(side, None)
+
+    def _pause_baseline_side(self, side):
+        if (self._baseline_collecting and side in self._baseline_sides
+                and not self._baseline_done[side]):
+            self._baseline_sides = tuple(target for target in self._baseline_sides
+                                         if target != side)
+            self._baseline_buffer[side].clear()
+            self._finish_baseline_if_complete()
 
     def _baseline_sample(self, side, raw16):
         """Advance the baseline calibration by one raw frame.
@@ -1664,22 +1704,18 @@ class BimanualViewer(Live3DViewer):
                 stack, axis=0).astype(np.float32)
             self._queue_force_baseline(side, self.tactile_baseline[side])
             self._baseline_done[side] = True
+            self._manual_baseline_pending.discard(side)
         self._finish_baseline_if_complete()
 
     def _finish_baseline_if_complete(self):
         if not self._baseline_collecting:
             return
-        # "Every side that contributed frames", not "every side the runtimes
-        # announced".  Two failures hide behind the wrong test: with an empty
-        # ``present_sides`` the condition is vacuously true, so the collection
-        # retires and the status claims a baseline that was never collected
-        # (the calibrated view would then silently keep showing raw numbers),
-        # while an announced side that stops delivering frames before its tenth
-        # sample would hold the collection open forever.
-        contributed = [side for side in ("left", "right")
+        # A silent hand can resume its manual request on its next fresh scan.
+        # Only hands contributing scans keep the shared progress overlay open.
+        contributed = [side for side in self._baseline_sides
                        if self._baseline_buffer[side]]
-        if contributed and all(self._baseline_done.get(side)
-                               for side in contributed):
+        if (not self._baseline_sides
+                or (contributed and all(self._baseline_done[side] for side in contributed))):
             self._baseline_collecting = False
             # Refresh the corrected map immediately for sides whose raw data is
             # already available, without waiting for their next tactile frame.
@@ -1769,8 +1805,9 @@ class BimanualViewer(Live3DViewer):
                             0.9, color, 2, cv2.LINE_AA)
 
     def _force_baseline_missing(self, side):
-        return (self.tactile_baseline.get(side) is None
-                or self._force_baseline_ids.get(side) is None)
+        return (self.force_sources.get(side) == "device"
+                and (self.tactile_baseline.get(side) is None
+                     or self._force_baseline_ids.get(side) is None))
 
     def _flush_force_baselines(self):
         if self._pressure_fit_busy or not self._pending_force_baselines:
@@ -1782,6 +1819,7 @@ class BimanualViewer(Live3DViewer):
     def _update_force_connection_state(self, statuses):
         for side, status in statuses.items():
             if not status.get("connected") or status.get("stale"):
+                self._pause_baseline_side(side)
                 if (self.tactile_force_frames.get(side) is not None
                         or self.force_statuses.get(side) != "disconnected"):
                     self._redraw_requested = True
@@ -1822,7 +1860,10 @@ class BimanualViewer(Live3DViewer):
         queues={side:q for side,q in self._param_command_queues.items() if side in self.present_sides}
         if not queues:
             return
-        plan=([{"op":op,"side":side} for side in queues] if requests is None else list(requests))
+        plan = ([
+            {"op": op, "side": side, "connection_id": self._force_connections[side]}
+            for side in queues
+        ] if requests is None else list(requests))
         self._pressure_fit_busy=True
         def worker():
             try:
@@ -1837,14 +1878,16 @@ class BimanualViewer(Live3DViewer):
                     from gui.force_parameters import request_once
                     payload=request_once(queues[side],self._param_result_queues[side],request,
                                          self._session_stop_event)
+                    if request.get("connection_id") != self._force_connections[side]:
+                        continue
                     if op == "read_raw":
-                        self.force_statuses[side]=str(payload.get("force_status","invalid"))
-                        self.force_errors[side]=str(payload.get("message", ""))
-                        if not payload.get("ok"): self.tactile_force_frames[side]=None
-                    elif (request.get("connection_id")==self._force_connections[side]
-                          and request.get("baseline_id")==self._force_baseline_ids[side]
+                        # The SDK frame owns the displayed force and its source.
+                        if not payload.get("ok") and self.tactile_force_frames[side] is None:
+                            self.force_statuses[side] = str(payload.get("force_status", "invalid"))
+                            self.force_errors[side] = str(payload.get("message", ""))
+                    elif (request.get("baseline_id") == self._force_baseline_ids[side]
                           and not payload.get("ok")):
-                        self.force_errors[side]=str(payload.get("message", ""))
+                        self.force_errors[side] = str(payload.get("message", ""))
             except Exception as exc:
                 self._pressure_fit_status=f"{type(exc).__name__}: {exc}"
             finally:
@@ -1860,16 +1903,14 @@ class BimanualViewer(Live3DViewer):
     def _ensure_force_baselines(self):
         if not self._force_output_requested():
             return
-        missing=tuple(side for side in self.present_sides if self._force_baseline_missing(side))
+        missing = tuple(side for side in self.present_sides
+                        if self._force_baseline_missing(side))
         if missing and not self._baseline_collecting:
             self._start_baseline_collection(sides=missing)
         elif missing:
             for side in missing:
                 if side not in self._baseline_sides:
-                    self._baseline_sides += (side,)
-                    self._baseline_buffer[side]=[]
-                    self._baseline_done[side]=False
-                    self._queue_force_baseline(side,None)
+                    self._add_baseline_side(side)
 
 
 def _synthesize_single_hand_bases(initial: np.ndarray) -> np.ndarray:
@@ -2253,15 +2294,13 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                 # The SDK exposes fitted force and its status on the restricted
                 # frame. force_fresh follows ADC scan freshness, even when a
                 # missing parameter/baseline leaves force_n unavailable.
-                source = str(getattr(frame, "force_source", "unavailable"))
-                force_status = str(getattr(frame, "force_status", "unread"))
-                force_error = str(getattr(frame, "force_error", "") or "")
-                connection_id = getattr(frame, "_force_connection_id", None)
-                baseline_id = getattr(frame, "_force_baseline_id", None)
-                force = getattr(frame, "force_n", None)
-                force = (np.asarray(force, np.float32).reshape(16, 16).copy()
-                         if force is not None and source == "device"
-                         and force_status == "ready" else None)
+                force_payload = _sdk_force_payload(frame)
+                source = force_payload["force_source"]
+                force_status = force_payload["force_status"]
+                force_error = force_payload["force_error"]
+                connection_id = force_payload["force_connection_id"]
+                baseline_id = force_payload["force_baseline_id"]
+                force = force_payload["force_n"]
                 adc = getattr(frame, "tactile_adc", None)
                 adc = (None if adc is None else
                        np.asarray(adc, np.float32).reshape(16, 16).copy())
@@ -3076,15 +3115,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                 for side in present_sides:
                     if snap[side]["force_version"] != last_force_versions[side]:
                         last_force_versions[side] = snap[side]["force_version"]
-                        viewer.set_tactile_side(
-                            side, None, raw=_snap_adc_or_none(snap, side),
-                            force_n=_snap_force_or_none(snap, side),
-                            force_status=snap[side]["force_status"],
-                            force_error=snap[side]["force_error"],
-                            tactile_fresh=snap[side]["force_fresh"],
-                            tactile_scan=snap[side]["tactile_scan"],
-                            force_connection_id=snap[side]["force_connection_id"],
-                            force_baseline_id=snap[side]["force_baseline_id"])
+                        viewer.set_tactile_snapshot(side, snap)
             ready = not present_sides or any(
                 snap[side]["joints"] is not None
                 for side in present_sides)

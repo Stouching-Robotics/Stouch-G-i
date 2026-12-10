@@ -28,9 +28,11 @@ import multiprocessing
 import sys
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+if not getattr(sys, "frozen", False):
+    # Keep the bootloader's DLL search paths, including an 8.3 alias after relaunch.
+    _ROOT = str(Path(__file__).resolve().parent)
+    if _ROOT not in sys.path:
+        sys.path.insert(0, _ROOT)
 
 
 _APPLICATIONS = {

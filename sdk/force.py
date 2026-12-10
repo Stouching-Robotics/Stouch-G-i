@@ -4,13 +4,11 @@ The five 2026-09 pressure-response reports define three regions per finger
 using ``response_ADC = k * force_N + b``.  The glove's 12-bit raw ADC is
 midscale-biased and the reports fit the 0..2047 response span. Device v4
 profiles use a measured per-cell unloaded baseline before applying their
-unchanged inverse relation. The older pure helper retains its fixed zero.
+unchanged inverse relation. Default coefficients divide the baseline-corrected
+response by the regional slope.
 
-This is the SDK's standalone copy of :mod:`gui.pressure_linear_fit`, so a
-customer can convert ``HandFrame.tactile_raw`` to newtons without importing the
-viewer tree (which pulls in cv2).  The region routing table below is physically
-identical to ``gui.rendering.tactile.HAND_REGIONS_LEFT/RIGHT``; if the physical
-wiring ever changes, update both places.
+The SDK converts both live and recorded pressure without importing the viewer.
+The region routing table follows the physical finger and palm wiring.
 """
 
 from __future__ import annotations
@@ -19,30 +17,27 @@ import copy
 from contextlib import nullcontext
 from dataclasses import dataclass
 import threading
+from threading import Thread
 import time
 from uuid import uuid4
 
 import numpy as np
 
-from common.errors import StreamClosedError
+from common.errors import DeviceBindingError, StreamClosedError
 
-from sdk.force_codec import decode_force_parameters
+from sdk.force_codec import ForceParameterError, decode_force_parameters
 
 
-# Exact STPF v4 block read from the reference glove after flashing.
-_LEGACY_FORCE_REFERENCE_DATA = bytes.fromhex(
-    "535450460400060100b5050501014003870102950329010321052201047d03510105cb082002"
+# Six factory reference slopes (thumb through palm) with zero intercept.
+# Encode the same profile returned by read_force_calibration and used for live N.
+_DEFAULT_FORCE_PROFILE_DATA = bytes.fromhex(
+    "535450460400060100b5050000014003000002950300000321050000047d03000005cb080000"
 )
-_LEGACY_FORCE_REFERENCE = decode_force_parameters(_LEGACY_FORCE_REFERENCE_DATA)
+_DEFAULT_FORCE_PROFILE = decode_force_parameters(_DEFAULT_FORCE_PROFILE_DATA)
 
 
-def _uses_legacy_force_reference(firmware: str | None, side: str) -> bool:
-    # The wire parser emits canonical dotted-decimal strings. Only 2.0.6
-    # and its matching hand-side encoding are eligible.
-    return isinstance(firmware, str) and (
-        firmware == "2.0.6"
-        or firmware == {"left": "2.0.61", "right": "2.0.62"}.get(side)
-    )
+_FORCE_PROBE_TIMEOUT_S = 1.0
+_FORCE_PROBE_RETRY_S = 5.0
 
 
 FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
@@ -184,7 +179,9 @@ def fit_finger_force_matrix(
 
     ``side`` is ``"left"`` or ``"right"`` (``HandFrame.side``).
 
-    A v4 delta-ADC calibration requires a finite 16x16 measured ``baseline``.
+    Without device parameters, each active cell uses its region's default
+    slope with zero intercept and the supplied baseline (2048 if omitted).
+    A device v4 delta-ADC calibration requires a finite 16x16 measured ``baseline``.
     Its response is clip(raw - baseline, 0, 2047); stored k/b are unchanged.
 
     A legacy ``calibration`` is the compact decoded block
@@ -201,62 +198,37 @@ def fit_finger_force_matrix(
     hand = str(side).lower()
     if hand not in {"left", "right"}:
         raise ValueError("side must be 'left' or 'right'")
-    if calibration is not None:
-        model = calibration.get("model")
-        if model == "delta_adc":
-            from sdk.force_codec import REGION_KEYS, ForceParameterError
-            fits = calibration.get("fits")
-            if calibration.get("version") != 4 or not isinstance(fits, dict) or set(fits) != set(REGION_KEYS) or "sets" in calibration:
-                raise ForceParameterError("invalid delta calibration schema")
-            if baseline is None:
-                raise ValueError("v4 force requires a measured baseline")
-            measured = np.asarray(baseline, dtype=np.float32)
-            if measured.shape != (16, 16) or not np.all(np.isfinite(measured)):
-                raise ValueError("baseline must be a finite 16x16 matrix")
-            response = np.where(np.isfinite(adc), np.clip(
-                adc - measured, 0.0, RAW_ADC_RESPONSE_MAX), np.nan)
-            force = np.full((16, 16), np.nan, dtype=np.float32)
-            regions = PRESSURE_REGIONS_LEFT if hand == "left" else PRESSURE_REGIONS_RIGHT
-            for key, name in zip(REGION_KEYS, (*FINGER_NAMES, "palm")):
-                if any(isinstance(fits[key][coefficient], bool) for coefficient in ("k", "b")):
-                    raise ForceParameterError("invalid boolean coefficient")
-                k, b = float(fits[key]["k"]), float(fits[key]["b"])
-                if not np.isfinite(k) or k <= 0 or not np.isfinite(b):
-                    raise ForceParameterError("invalid coefficient")
-                idx = np.ix_(regions[name]["rows"], regions[name]["cols"])
-                force[idx] = np.maximum(0.0, (response[idx] - b) / k)
-            return force
-        if model not in (None, "raw_adc_normalized") or "fits" in calibration:
-            raise ValueError("conflicting calibration schema")
-        return _fit_from_compact_block(adc, hand, calibration)
-
-    response_adc = np.clip(
-        adc - RAW_ADC_ZERO, 0.0, RAW_ADC_RESPONSE_MAX)
-
-    regions = PRESSURE_REGIONS_LEFT if hand == "left" else PRESSURE_REGIONS_RIGHT
-    force = np.full((16, 16), np.nan, dtype=np.float32)
-    for finger, name in enumerate(FINGER_NAMES):
-        config = regions[name]
-        rows = list(config["rows"])
-        columns = list(config["cols"])
-        if len(rows) == 3:
-            for region, row in enumerate(rows):
-                force[row, columns] = np.maximum(
-                    0.0,
-                    (response_adc[row, columns] - LINEAR_B[finger, region])
-                    / LINEAR_K[finger, region],
-                )
-        elif len(columns) == 3:
-            for region, column in enumerate(columns):
-                force[rows, column] = np.maximum(
-                    0.0,
-                    (response_adc[rows, column] - LINEAR_B[finger, region])
-                    / LINEAR_K[finger, region],
-                )
-        else:
-            raise ValueError(
-                f"{hand} {name} must expose exactly three fitted regions")
-    return force
+    if calibration is None:
+        calibration = _DEFAULT_FORCE_PROFILE
+        if baseline is None:
+            baseline = _REFERENCE_FORCE_BASELINE
+    model = calibration.get("model")
+    if model == "delta_adc":
+        from sdk.force_codec import REGION_KEYS, ForceParameterError
+        fits = calibration.get("fits")
+        if calibration.get("version") != 4 or not isinstance(fits, dict) or set(fits) != set(REGION_KEYS) or "sets" in calibration:
+            raise ForceParameterError("invalid delta calibration schema")
+        if baseline is None:
+            raise ValueError("v4 force requires a measured baseline")
+        measured = np.asarray(baseline, dtype=np.float32)
+        if measured.shape != (16, 16) or not np.all(np.isfinite(measured)):
+            raise ValueError("baseline must be a finite 16x16 matrix")
+        response = np.where(np.isfinite(adc), np.clip(
+            adc - measured, 0.0, RAW_ADC_RESPONSE_MAX), np.nan)
+        force = np.full((16, 16), np.nan, dtype=np.float32)
+        regions = PRESSURE_REGIONS_LEFT if hand == "left" else PRESSURE_REGIONS_RIGHT
+        for key, name in zip(REGION_KEYS, (*FINGER_NAMES, "palm")):
+            if any(isinstance(fits[key][coefficient], bool) for coefficient in ("k", "b")):
+                raise ForceParameterError("invalid boolean coefficient")
+            k, b = float(fits[key]["k"]), float(fits[key]["b"])
+            if not np.isfinite(k) or k <= 0 or not np.isfinite(b):
+                raise ForceParameterError("invalid coefficient")
+            idx = np.ix_(regions[name]["rows"], regions[name]["cols"])
+            force[idx] = np.maximum(0.0, (response[idx] - b) / k)
+        return force
+    if model not in (None, "raw_adc_normalized") or "fits" in calibration:
+        raise ValueError("conflicting calibration schema")
+    return _fit_from_compact_block(adc, hand, calibration)
 
 
 __all__ = [
@@ -312,6 +284,10 @@ class _ForceCalibrationSession:
         self._force_generation = None
         self._force_device_data = None
         self._force_read_lock = None
+        self._force_probe_thread = None
+        self._force_probe_connection_id = None
+        self._force_cached_read = None
+        self._force_retry_after = 0.0
         self._force_state = {"source": "unavailable", "status": "unread", "error": "", "calibration": None}
 
     def _transport_state_lock(self):
@@ -323,6 +299,8 @@ class _ForceCalibrationSession:
             self._force_revision += 1
             self._force_generation = None
             self._force_device_data = None
+            self._force_cached_read = None
+            self._force_retry_after = 0.0
             self._force_state = {"source": "unavailable", "status": status, "error": error, "calibration": None}
 
     def _clear_force_baseline(self):
@@ -337,7 +315,8 @@ class _ForceCalibrationSession:
         transport = None if stream is None else stream._transport
         key = ((transport, transport.connection_generation)
                if self._started and not self._stop.is_set()
-               and transport is not None and transport.connected else None)
+               and transport is not None and transport.connected
+               and not self._force_transport_stopping(transport) else None)
         previous = self._force_connection_key
         if (key is None and previous is None) or (
                 key is not None and previous is not None
@@ -351,18 +330,21 @@ class _ForceCalibrationSession:
         if previous is not None:
             self._invalidate_force("disconnected", "connection or parameters changed during read")
 
-    def _has_legacy_force_reference(self) -> bool:
-        # Connection identity and the transport's version belong to the same
-        # observation. The transport resets its version on every new generation.
-        return (self._force_connection_key is not None and self.config.include_tactile
-                and _uses_legacy_force_reference(self._stream.firmware_version, self.config.side))
+    @staticmethod
+    def _force_transport_stopping(transport) -> bool:
+        stop = getattr(transport, "stop_event", None)
+        return stop is not None and stop.is_set()
 
     def _force_snapshot(self):
         with self._lock, self._transport_state_lock():
             self._sync_force_connection()
-            if self._force_state["source"] != "device" and self._has_legacy_force_reference():
+            # SDK 兼容性约定：禁止删除默认参数回退，也禁止按固件版本限定回退。
+            # 所有已连接且提供有效 ADC 的手套，在没有可用设备参数时都必须输出参考牛顿值。
+            # 普通读帧不得等待设备读参应答；无应答的手套也必须持续出帧。
+            if (self._force_state["source"] != "device" and self.config.include_tactile
+                    and self._force_connection_id is not None):
                 state = {"source": "reference", "status": "ready", "error": "",
-                         "calibration": copy.deepcopy(_LEGACY_FORCE_REFERENCE)}
+                         "calibration": copy.deepcopy(_DEFAULT_FORCE_PROFILE)}
             else:
                 state = copy.deepcopy(self._force_state)
             state.update(connection_id=self._force_connection_id,
@@ -402,6 +384,49 @@ class _ForceCalibrationSession:
     def read_force_calibration(self, *, timeout_s=5.0):
         return self._read_force_calibration(timeout_s)
 
+    def _start_force_parameter_read(self, *, validate_side=None):
+        """Schedule one read after the first valid tactile scan. Caller holds both locks."""
+        connection_id = self._force_connection_id
+        if (connection_id is None or self._force_state["source"] == "device"
+                or connection_id == self._force_probe_connection_id
+                or self._force_cached_read is not None):
+            return
+        self._schedule_force_parameter_read(_FORCE_PROBE_TIMEOUT_S, validate_side)
+
+    def _schedule_force_parameter_read(self, timeout_s, validate_side):
+        if (self._force_read_lock.locked()
+                or (self._force_probe_thread is not None and self._force_probe_thread.is_alive())):
+            return
+        self._force_probe_connection_id = self._force_connection_id
+        self._force_probe_thread = Thread(
+            target=self._read_force_calibration,
+            args=(timeout_s,),
+            kwargs={"expected_connection_id": self._force_probe_connection_id,
+                    "validate_side": validate_side},
+            name=f"sdk-{self.config.side}-force-parameters", daemon=True)
+        self._force_probe_thread.start()
+
+    def _join_force_parameter_read(self):
+        """Join the probe after stopping its transport."""
+        worker = self._force_probe_thread
+        if worker is not None:
+            worker.join(timeout=3.0)
+            if worker.is_alive():
+                raise StreamClosedError("force parameter worker did not stop")
+            self._force_probe_thread = None
+
+    def _wait_for_force_connection(self, stream, transport, deadline):
+        while True:
+            with self._lock, self._transport_state_lock():
+                if (self._stream is not stream or stream._transport is not transport
+                        or transport.connection_generation != 0
+                        or self._force_transport_stopping(transport)):
+                    return
+                stop = self._stop
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or stop.wait(min(0.02, remaining)):
+                return
+
     def _read_force_calibration(self, timeout_s, *, expected_connection_id=None, validate_side=None):
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._lock, self._transport_state_lock():
@@ -414,14 +439,15 @@ class _ForceCalibrationSession:
                 return ForceCalibrationResult(False, error="tactile is disabled", status="no_tactile")
             transport = stream._transport
             connection_id = self._force_connection_id
-            if connection_id is None and transport.connection_generation != 0:
+            if connection_id is None and (transport.connection_generation != 0
+                                          or self._force_transport_stopping(transport)):
                 return ForceCalibrationResult(False, error="transport is disconnected", status="disconnected")
             if expected_connection_id is not None and connection_id != expected_connection_id:
                 return ForceCalibrationResult(False, error="connection changed", status="disconnected")
-            wait_for_version = stream.firmware_version is None
+            waiting_for_open = connection_id is None
 
-        if wait_for_version:
-            stream.wait_for_version(max(0.0, deadline - time.monotonic()))
+        if waiting_for_open:
+            self._wait_for_force_connection(stream, transport, deadline)
 
         with self._lock, self._transport_state_lock():
             self._sync_force_connection()
@@ -432,66 +458,78 @@ class _ForceCalibrationSession:
                 return ForceCalibrationResult(False, error="connection changed or is unavailable",
                                               status="disconnected")
             if validate_side is not None:
-                validate_side(stream.firmware_version)
-            if self._has_legacy_force_reference():
-                return self._reference_force_result()
-            if stream.firmware_version is None:
-                return ForceCalibrationResult(False, error="firmware version was not announced",
-                                              status="timeout")
+                try:
+                    validate_side(stream.firmware_version)
+                except DeviceBindingError as exc:
+                    return ForceCalibrationResult(False, error=str(exc), status="invalid")
             generation = transport.connection_generation
             connection_id = self._force_connection_id
             read_lock = self._force_read_lock
+            probing = (self._force_probe_connection_id == connection_id
+                       and self._force_probe_thread is not None
+                       and self._force_probe_thread.is_alive())
+            if expected_connection_id is None:
+                if probing:
+                    return self._current_force_calibration_result()
+                if self._force_cached_read is not None:
+                    now = time.monotonic()
+                    remaining = min(_FORCE_PROBE_TIMEOUT_S, deadline - now)
+                    if now >= self._force_retry_after and remaining > 0:
+                        self._schedule_force_parameter_read(remaining, validate_side)
+                    return copy.deepcopy(self._force_cached_read)
+            if not read_lock.acquire(blocking=False):
+                return ForceCalibrationResult(False, error="parameter channel busy", status="timeout")
+            revision = self._force_revision
+            read_timeout = max(0.0, deadline - time.monotonic())
+            if self._force_state["source"] != "device":
+                read_timeout = min(read_timeout, _FORCE_PROBE_TIMEOUT_S)
 
         # Hold the connection's slot through publication as well as I/O.
-        acquired = read_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
         try:
-            with self._lock, self._transport_state_lock():
-                self._sync_force_connection()
-                if connection_id != self._force_connection_id:
-                    return ForceCalibrationResult(False, error="connection changed during read",
-                                                  status="disconnected")
-                if not acquired:
-                    return ForceCalibrationResult(False, error="parameter channel busy",
-                                                  status="timeout")
-                if self._has_legacy_force_reference():
-                    return self._reference_force_result()
-                if self._force_state["calibration"] is None:
-                    self._invalidate_force("reading")
-                revision = self._force_revision
-            result, silent = self._read_force_calibration_result(
-                transport, generation, max(0.0, deadline - time.monotonic()))
+            result, silent = self._read_force_calibration_result(transport, generation, read_timeout)
             with self._lock, self._transport_state_lock():
                 self._sync_force_connection()
                 if revision != self._force_revision or connection_id != self._force_connection_id:
                     return ForceCalibrationResult(False, data=result.data, status="disconnected",
                                                   error="connection or parameters changed during read")
-                source = "device"
                 if silent:
-                    if self._force_state["source"] == "device":
-                        return ForceCalibrationResult(True, data=self._force_device_data,
-                                                      calibration=copy.deepcopy(self._force_state["calibration"]),
-                                                      status="ready")
-                    result = self._reference_force_result()
-                    source = "reference"
-                elif result.status == "timeout" and self._force_state["calibration"] is not None:
-                    return result
-                self._force_revision += 1
-                self._force_generation = generation
-                self._force_device_data = result.data if result.ok and source == "device" else None
-                self._force_state = {
-                    "source": source if result.ok else "unavailable",
-                    "status": result.status, "error": result.error,
-                    "calibration": copy.deepcopy(result.calibration),
-                }
+                    return self._cache_force_read(self._current_force_calibration_result())
+                if result.status in ("empty", "incompatible"):
+                    # The transport verified the bytes. They supersede any older profile.
+                    self._invalidate_force(result.status, result.error)
+                    return self._cache_force_read(self._reference_force_result())
+                if result.ok:
+                    self._force_cached_read = None
+                    if self._force_device_data != result.data:
+                        self._force_revision += 1
+                        self._force_generation = generation
+                        self._force_device_data = result.data
+                        self._force_state = {
+                            "source": "device", "status": result.status, "error": result.error,
+                            "calibration": copy.deepcopy(result.calibration),
+                        }
+                elif expected_connection_id is not None and result.status != "disconnected":
+                    return self._cache_force_read(result)
                 return result
         finally:
-            if acquired:
-                read_lock.release()
+            read_lock.release()
+
+    def _cache_force_read(self, result):
+        self._force_cached_read = copy.deepcopy(result)
+        self._force_retry_after = time.monotonic() + _FORCE_PROBE_RETRY_S
+        return result
+
+    def _current_force_calibration_result(self):
+        if self._force_state["source"] == "device":
+            return ForceCalibrationResult(True, data=self._force_device_data,
+                                          calibration=copy.deepcopy(self._force_state["calibration"]),
+                                          status="ready")
+        return self._reference_force_result()
 
     @staticmethod
     def _reference_force_result():
-        return ForceCalibrationResult(True, calibration=copy.deepcopy(_LEGACY_FORCE_REFERENCE),
-                                      data=_LEGACY_FORCE_REFERENCE_DATA, status="ready")
+        return ForceCalibrationResult(True, calibration=copy.deepcopy(_DEFAULT_FORCE_PROFILE),
+                                      data=_DEFAULT_FORCE_PROFILE_DATA, status="ready")
 
     def _read_force_calibration_result(self, transport, generation, timeout_s):
         data = None
@@ -504,10 +542,13 @@ class _ForceCalibrationSession:
                           else "disconnected" if failure == "disconnected" else "invalid")
                 return ForceCalibrationResult(False, data=data, error=raw.message,
                                               status=status), failure == "no_ack"
-            if not data or all(b == 0xff for b in data):
+            if not data or not any(data) or all(b == 0xff for b in data):
                 return ForceCalibrationResult(False, data=data, error="parameter block is empty",
                                               status="empty"), False
             calibration = decode_force_parameters(data, expected_side=self.config.side)
             return ForceCalibrationResult(True, calibration=calibration, data=data, status="ready"), False
+        except ForceParameterError as exc:
+            return ForceCalibrationResult(False, data=data, error=str(exc),
+                                          status="incompatible"), False
         except Exception as exc:
             return ForceCalibrationResult(False, data=data, error=str(exc), status="invalid"), False

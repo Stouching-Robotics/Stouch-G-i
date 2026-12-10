@@ -1,5 +1,5 @@
 {
-  "sdk_version": "2.5.12",
+  "sdk_version": "2.5.13",
   "python_abi": "cp310",
   "platforms": [
     "linux.aarch64",
@@ -11,73 +11,73 @@
       "method": "pyarmor",
       "artifact": "algorithm/glove_21_live_lite.py",
       "source_sha256": "60ff0bdbb6001fdc46f23acd3faf064b4b3480657c8371303eada5092957d3fa",
-      "sha256": "8aeac224acca61a7f96c9be7f19e78a7b7cbb3dce9ce5b6f2ff3d33740e71d81"
+      "sha256": "435589c81335f6bab31639a936f450334dbf9acb18d6a37591b3bd61d60d9992"
     },
     "algorithm/hand/safety.py": {
       "method": "pyarmor",
       "artifact": "algorithm/hand/safety.py",
       "source_sha256": "d885c4219d84b0d5bd0f30687fa6c73b1281a19b3a9af1682a697a70603712ec",
-      "sha256": "d3be74c5070811734c7b703847c2512d37a0dbc175e570304a3a5eb3a061ec89"
+      "sha256": "66c11b4e8c2ed82e95476f02be2d167cdc13f5f928a6bd795dfca4be030c5b93"
     },
     "algorithm/imu_warmup.py": {
       "method": "pyarmor",
       "artifact": "algorithm/imu_warmup.py",
       "source_sha256": "0f64a47eacadc76372193fc027dd6e6026c645523095efe9ca1ce7a200bb02a8",
-      "sha256": "25aa4573482b1f7ba0774c3d01d4e2e999745eb248fb0ab3794f4ff94b41ea23"
+      "sha256": "aa461860c0cc84e891f1630f6a3e1dbe603f49848d02599d2ffcce21bf1d8a1f"
     },
     "algorithm/lite/fist_preset.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/fist_preset.py",
       "source_sha256": "7caf3461a9a5b7c35a578581f0253f03728434ebf667eef738541560855e389d",
-      "sha256": "fa491b67767ab268dcb355ffae3e96306367e826c454d0d92202b009c5685805"
+      "sha256": "fc0f51d267bc1e3cd9f2f7ca453652cc474f61b64c5c7ac4d45ed611e6774c5d"
     },
     "algorithm/lite/fist_target.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/fist_target.py",
       "source_sha256": "9b3f4dcfbcbec2e7b37a10f5de00f00bf100ba2d15f29e349915346f0bab04bb",
-      "sha256": "51bf02b9ec1ade2475064c65abbea40414f513d7c357051396a35ee75a1fede5"
+      "sha256": "d097beb727a437cb99a5b62e37d6127b1570d7853795db1cdf6d4754de1a615d"
     },
     "algorithm/lite/gesture_retarget.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/gesture_retarget.py",
       "source_sha256": "eb82c6583a1c6243bebae7b988d38af5ef7769cec0b3c0d3dfc9ff6e04c94901",
-      "sha256": "8dd8defdc802119f90789b2238eef951ac6ad25a0764346b1d3ac893f589a4f8"
+      "sha256": "a87504958de8ce40a03c23dd94e5d6aa8442e92453f4129a70064cafb076a4de"
     },
     "algorithm/lite/hinge_contact.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/hinge_contact.py",
       "source_sha256": "7546ee20c96116039cd3e12de03078b8dc4eab62ffcd1115eb862ad4629e3bf0",
-      "sha256": "a4325c7da45b0e6bbc68026354ed4fa4d92035cc2cd88677481c9b62d4770df9"
+      "sha256": "c2d68af0d389c94533eabbd4b24439a8040fbbdd6c28bd7174d286b2fc2de7d1"
     },
     "algorithm/lite/pose_progress.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/pose_progress.py",
       "source_sha256": "91bfdce478136eeddc2e7c016371f8b8f5e2d560b253bde15714ee1319d42852",
-      "sha256": "229b7db52157d6ffc6e77409136db9e042690cf63c79039d8e203f47cae19e35"
+      "sha256": "3d8f520702a3433594e595f6fade3bf0ed8ee96f62fc209f2abb19767ea9e373"
     },
     "algorithm/lite/root_limits.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/root_limits.py",
       "source_sha256": "322f4c6c6cb9438505b3899a398bcd8349e75e80b34788ccd780545681551c4d",
-      "sha256": "9d7f76bfb0258c6e33e126b2ef82afc576fa965f755995e6d36f6d0aa1f2cf13"
+      "sha256": "5f980776c30c929469f9deac0778ffc099611f7f9d090e7762cf6b4e38617ce0"
     },
     "algorithm/lite/sensor_motion_refit.py": {
       "method": "pyarmor",
       "artifact": "algorithm/lite/sensor_motion_refit.py",
       "source_sha256": "f3c44899bcdb8ac559835082c8aa8a95c252bdd0f9778024fe0129c6b3179de0",
-      "sha256": "bb5304c33e19fe4241beefa5115ce605e3bd1496491d1ea8f4fdacdfefd6e2ea"
+      "sha256": "4846b2ceeb39ae812260afd0640ca0f64638f66b0379c1b27d30770cbd9737a3"
     },
     "algorithm/solver.py": {
       "method": "pyarmor",
       "artifact": "algorithm/solver.py",
       "source_sha256": "2a6b250380632647ea9bc4feef128197d8388cec4036dc09e3d48d01d80f3853",
-      "sha256": "ea7d1904ae768fc4a54bd0db03136b594ba7d59c871b15577162c28e2fc8c94d"
+      "sha256": "01843b2a4ad95bd865415a9eced2d97ea7bc2d261194d0ee4da0ca6d12aa0f0c"
     }
   },
   "runtime_sha256": {
-    "pyarmor_runtime_000000/__init__.py": "d9c3614f9f72bafe1db4a83a2e50b99d1dea85aeb85c4a759449019195f0c124",
-    "pyarmor_runtime_000000/linux_aarch64/pyarmor_runtime.so": "2ffe367dd8705a2f8d724a846d5497fcdf808bcf475f99bf23e788a6a9d568a3",
-    "pyarmor_runtime_000000/linux_x86_64/pyarmor_runtime.so": "39d0ceff0854bbe56829a81f0996c66a4cbbb01d97097aee33712a35e33908aa",
-    "pyarmor_runtime_000000/windows_x86_64/pyarmor_runtime.pyd": "d691f9386ac9217aa17f7d65c1154c3990f286180185ea1518f6b8649ac808a1"
+    "pyarmor_runtime_000000/__init__.py": "c87b26ee7f24d502d875d275565d905888e2f5178a079c73f7e43fdf0e945933",
+    "pyarmor_runtime_000000/linux_aarch64/pyarmor_runtime.so": "62eee0ce264dd857822187c6343d819fc77ffd0c678c54f0c1d805b692706b15",
+    "pyarmor_runtime_000000/linux_x86_64/pyarmor_runtime.so": "d64de86b0a7ff1a55572bf2112eefb207db29d0dc529967d435f4fa52981eec4",
+    "pyarmor_runtime_000000/windows_x86_64/pyarmor_runtime.pyd": "b3dded5216f2a476778393e72dc06f39e49fd4cb798c9f739231400813b4bbb9"
   }
 }

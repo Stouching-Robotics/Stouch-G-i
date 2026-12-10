@@ -518,6 +518,7 @@ class GloveEngine(_ForceCalibrationSession):
                     self._tactile_generation += 1
                     self._tactile_fps = self._note_tactile_scan(
                         time.monotonic())
+                    self._start_force_parameter_read()
         except Exception as exc:
             with self._lock:
                 self._last_tactile_error = f"{type(exc).__name__}: {exc}"
@@ -563,22 +564,27 @@ class GloveEngine(_ForceCalibrationSession):
         with self._lock, self._transport_state_lock():
             state = self._force_snapshot()
             connection_id = getattr(frame, "_force_connection_id", None)
-            # Explicit reads can advance the device revision while the same
-            # reference coefficients remain active on this connection.
+            baseline_revision = getattr(frame, "_force_baseline_revision", None)
             if (frame.force_source != state["source"]
                     or (state["source"] != "reference"
                         and getattr(frame, "_force_revision", None) != self._force_revision)
                     or connection_id != state["connection_id"]
-                    or getattr(frame, "_force_baseline_revision", None) != self._force_baseline_revision):
+                    or baseline_revision != self._force_baseline_revision):
+                force = None
                 source, status, error = state["source"], state["status"], state["error"]
                 if connection_id is None or connection_id != state["connection_id"]:
                     source, status, error = "unavailable", "disconnected", "frame belongs to a previous connection"
+                elif baseline_revision == self._force_baseline_revision:
+                    # Parameters can change while this scan is queued.
+                    force, status, error = _force_for_scan(
+                        frame.tactile_raw, self.config.side, state, self._force_baseline)
                 elif (state["source"] == "device" and state["calibration"] is not None
                       and state["calibration"]["model"] == "delta_adc"
                       and not state["baseline_ready"]):
                     status, error = "no_baseline", "measured force baseline is unavailable"
-                filtered = replace(frame, force_n=None, force_source=source,
-                                   force_status=status, force_error=error, force_fresh=False)
+                filtered = replace(frame, force_n=force, force_source=source,
+                                   force_status=status, force_error=error,
+                                   force_fresh=force is not None and frame.tactile_fresh)
                 # Preserve origin: replacing dataclass fields drops internal metadata.
                 for name in ("_force_revision", "_force_connection_id", "_force_baseline_id",
                              "_force_baseline_revision", "_connection_generation"):
@@ -703,6 +709,7 @@ class GloveEngine(_ForceCalibrationSession):
                 thread.join(timeout=2.0)
         if self._stream is not None:
             self._stream.stop()
+        self._join_force_parameter_read()
         if any(thread.is_alive() for thread in self._threads):
             raise StreamClosedError(f"{self.config.side} glove workers did not stop")
         self._threads.clear()
