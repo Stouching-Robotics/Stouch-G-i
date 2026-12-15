@@ -62,6 +62,8 @@ def _step_specs(side: str, workflow: str = "simplified", include_return_open: bo
          MoCapCalibrateShapeType.LITTLE),
         (CalibrationStep("contact_compute", "Compute Fine Calibration", "compute", "contact"),
          MoCapCalibrateShapeType.CALC),
+        (CalibrationStep("parallel_adduct", "Adduction - Fingers Together", "capture", "adduct"),
+         "capture"),
         (CalibrationStep("fist_capture", "Fist - Capture and Compute", "capture", "fist"),
          MoCapCalibrateFistType.CAPTURE),
         (CalibrationStep("verify_open", "Return-Open Verification", "capture", "contact"),
@@ -71,7 +73,7 @@ def _step_specs(side: str, workflow: str = "simplified", include_return_open: bo
         return specs
     if workflow != "simplified":
         raise ValueError("calibration workflow must be full or simplified")
-    selected = tuple(specs[index] for index in (0, 1, 5, 8, 9, 10, 11, 12, 13))
+    selected = tuple(specs[index] for index in (0, 1, 5, 8, 9, 10, 11, 12, 13, 14))
     selected = (*selected[:2],
                 (CalibrationStep("root_compute", "Compute Root and Installation Calibration",
                                  "compute", "root"), MoCapCalibrateRootType.CALC),
@@ -184,6 +186,8 @@ class ImuCalibratorEngine:
                 command(self._backend.hand.update_root_calibrator, trigger)
             elif step.stage == "installation":
                 command(self._backend.hand.update_installation_calibrator, trigger)
+            elif step.stage == "adduct":
+                command(self._backend.hand.update_parallel_adduct, trigger)
             elif step.stage == "fist":
                 command(self._backend.hand.update_fist_calibrator, trigger)
                 command(self._backend.hand.update_fist_calibrator, MoCapCalibrateFistType.CALC)

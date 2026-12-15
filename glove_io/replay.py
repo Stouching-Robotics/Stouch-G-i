@@ -5,9 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import polars as pl
 
-from gui.rendering import replay as replay_application
+from glove_io.parquet_reader import ReplayFile, array_column
 from glove_io.session import (
     load_session_metadata, session_metadata_path)
 from common.errors import ReplayError
@@ -20,11 +19,19 @@ class ReplayEngine:
         if not path.is_file():
             raise ReplayError(f"recording does not exist: {path}")
         try:
-            frame = pl.read_parquet(path)
+            source = ReplayFile(path)
+            fields = source.columns & {
+                "observation.keypoints.hand_0_present",
+                "observation.keypoints.hand_1_present",
+                "observation.keypoints.hand_3d",
+                "observation.tactile.left_glove",
+                "observation.tactile.right_glove",
+            }
+            frame = source.read(fields)
             metadata = load_session_metadata(path)
         except Exception as exc:
             raise ReplayError(str(exc)) from exc
-        columns = set(frame.columns)
+        columns = source.columns
         tactile_columns = [
             name for name in columns
             if name in {
@@ -42,24 +49,22 @@ class ReplayEngine:
         tactile_valid_frames = 0
         tactile_nonzero_samples = 0
         for column in tactile_columns:
-            values = np.asarray(
-                frame[column].to_numpy(), dtype=np.float32).reshape(
-                    frame.height, -1)
+            if not source.count:
+                continue
+            values = array_column(frame[column], (16, 16)).reshape(source.count, -1)
             tactile_valid_frames += int(
                 np.isfinite(values).any(axis=1).sum())
             tactile_nonzero_samples += int(
                 np.count_nonzero(np.nan_to_num(values)))
         sides = []
         if "observation.keypoints.hand_0_present" in columns:
-            if bool(frame["observation.keypoints.hand_0_present"].any()):
+            if any(frame["observation.keypoints.hand_0_present"]):
                 sides.append("left")
         if "observation.keypoints.hand_1_present" in columns:
-            if bool(frame["observation.keypoints.hand_1_present"].any()):
+            if any(frame["observation.keypoints.hand_1_present"]):
                 sides.append("right")
         if not sides:
-            values = np.asarray(
-                frame["observation.keypoints.hand_3d"].to_list(),
-                dtype=np.float32).reshape(-1, 2, 21, 3)
+            values = array_column(frame["observation.keypoints.hand_3d"], (2, 21, 3))
             if np.isfinite(values[:, 0]).any():
                 sides.append("left")
             if np.isfinite(values[:, 1]).any():
@@ -71,7 +76,7 @@ class ReplayEngine:
             mode=str(metadata.get(
                 "mode", "bimanual" if len(sides) == 2 else "single")),
             sides=tuple(sides),
-            frame_count=frame.height,
+            frame_count=source.count,
             sample_fps=float(metadata.get("sample_fps", 30.0)),
             has_imu=any(name.startswith("observation.imu.")
                         for name in columns),
@@ -95,13 +100,21 @@ class ReplayEngine:
         tactile_scale: float = 0.6,
         overwrite: bool = False,
     ) -> ReplayResult:
-        info = self.inspect(input_path)
+        # Export only needs the footer and session defaults before rendering.
+        path = Path(input_path).resolve()
+        if not path.is_file():
+            raise ReplayError(f"recording does not exist: {path}")
+        try:
+            count = ReplayFile(path).count
+            sample_fps = float(load_session_metadata(path).get("sample_fps", 30.0))
+        except Exception as exc:
+            raise ReplayError(str(exc)) from exc
         output = (Path(output_path).resolve() if output_path is not None
-                  else info.parquet_path.parent / "preview.mp4")
+                  else path.parent / "preview.mp4")
         if output.exists() and not overwrite:
             raise ReplayError(f"replay output already exists: {output}")
         output.parent.mkdir(parents=True, exist_ok=True)
-        argv = [str(info.parquet_path), "--out", str(output)]
+        argv = [str(path), "--out", str(output)]
         if fps is not None:
             if float(fps) <= 0.0:
                 raise ValueError("fps must be positive")
@@ -120,6 +133,7 @@ class ReplayEngine:
                 raise ValueError("view must be static or rotating")
             argv.extend(["--view", view])
         try:
+            from gui.rendering import replay as replay_application
             result = replay_application.main(argv)
         except SystemExit as exc:
             raise ReplayError(str(exc)) from exc
@@ -128,8 +142,8 @@ class ReplayEngine:
         if result not in (None, 0) or not output.is_file():
             raise ReplayError(f"replay did not create output: {output}")
         return ReplayResult(
-            input_path=info.parquet_path,
+            input_path=path,
             output_path=output,
-            frame_count=info.frame_count,
-            sample_fps=float(fps if fps is not None else info.sample_fps),
+            frame_count=count,
+            sample_fps=float(fps if fps is not None else sample_fps),
         )

@@ -12,7 +12,7 @@ class CalibrationRenderBackend:
         self._factory = factory
         self._renderer = None
         self._details = {}
-        self.set_mode(mode if mode is not None else os.getenv('STOUCH_CALIBRATION_RENDERER', 'auto'))
+        self.set_mode(mode if mode is not None else os.getenv('STOUCH_CALIBRATION_RENDERER', os.getenv('STOUCH_RENDERER', 'auto')))
 
     @property
     def mode(self):
@@ -65,7 +65,7 @@ class CalibrationRenderBackend:
             image = self._renderer.render(target_px, live_px, faces, width, height)
             if (not isinstance(image, QImage) or image.isNull()
                     or image.width() != width or image.height() != height):
-                raise RuntimeError('OpenGL returned an invalid calibration image')
+                raise RuntimeError('OpenGL returned an invalid image')
             self._active = 'opengl'
             self._details = dict(self._renderer.info)
             return image
@@ -74,7 +74,7 @@ class CalibrationRenderBackend:
             self._active = 'software'
             self._release()
             logging.getLogger(__name__).warning(
-                'Calibration GPU unavailable; continuing with CPU compatibility: %s', self._reason)
+                'GPU unavailable; continuing with CPU compatibility: %s', self._reason)
             return None
 
     def close(self, *_ignored):

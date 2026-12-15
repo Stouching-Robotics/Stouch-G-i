@@ -295,6 +295,10 @@ class ImuCalibrationCLI:
             # 可直接回灌 MoCapHandConfig 重建（见验证步骤 4）。
             "param_inst_calib": hc.param_inst_calib,
             "param_shape_calib": hc.param_shape_calib,
+            **({"parallel_adduct": None}
+               if not getattr(self.hand, "include_parallel_adduct", True)
+               else {"parallel_adduct": self.hand._pending_adduct}
+               if getattr(self.hand, "_pending_adduct", None) else {}),
             "quality": {
                 "root": {
                     "max_residual_deg": root_q.get("max_residual_deg"),

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from time import time_ns
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 
 from PySide6.QtCore import QSignalBlocker, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
@@ -221,7 +221,7 @@ class _CanvasArea(QWidget):
         if self._view_control.was_moved_by_user():
             self._view_control._move_to(self._view_control.pos())
             return
-        preferred_y = 56
+        preferred_y = 102 if hasattr(self._controller, "recording_state") else 56
         max_y = max(margin, self.height() - self._view_control.height() - margin)
         self._view_control.move(
             max(margin, self.width() - self._view_control.width() - margin),
@@ -294,6 +294,9 @@ class _CanvasArea(QWidget):
         elif ev.button() == Qt.MiddleButton:
             self._controller._on_mouse(
                 cv2.EVENT_MBUTTONDOWN, x, y, 0, None)
+        elif ev.button() == Qt.RightButton:
+            self._controller._on_mouse(
+                cv2.EVENT_RBUTTONDOWN, x, y, 0, None)
         ev.accept()
 
     def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
@@ -305,6 +308,9 @@ class _CanvasArea(QWidget):
             # Note: cv2.EVENT_MBUTTONUP == 6 (not 5); must use the symbolic name.
             self._controller._on_mouse(
                 cv2.EVENT_MBUTTONUP, x, y, 0, None)
+        elif ev.button() == Qt.RightButton:
+            self._controller._on_mouse(
+                cv2.EVENT_RBUTTONUP, x, y, 0, None)
         ev.accept()
 
     def mouseMoveEvent(self, ev) -> None:  # noqa: N802
@@ -314,6 +320,8 @@ class _CanvasArea(QWidget):
             flags = cv2.EVENT_FLAG_LBUTTON
         elif buttons & Qt.MiddleButton:
             flags = cv2.EVENT_FLAG_MBUTTON
+        elif buttons & Qt.RightButton:
+            flags = cv2.EVENT_FLAG_RBUTTON
         else:
             flags = 0
         self._controller._on_mouse(cv2.EVENT_MOUSEMOVE, x, y, flags, None)
@@ -781,6 +789,7 @@ class QtCanvas(QWidget):
         self._root_limits_toggle: QCheckBox | None = None
         self._root_limits_blending_toggle: QCheckBox | None = None
         self._fist_correction_toggle: QCheckBox | None = None
+        self._parallel_adduct_toggle: QCheckBox | None = None
         self._root_limits_blending_available = False
         self._contact_blend: QSlider | None = None
         self._contact_label: QLabel | None = None
@@ -906,7 +915,7 @@ class QtCanvas(QWidget):
             pose_layout.setContentsMargins(0, 0, 0, 0)
             pose_layout.setVerticalSpacing(0)
             self._root_limits_toggle = QCheckBox()
-            self._root_limits_toggle.setChecked(True)
+            self._root_limits_toggle.setChecked(False)
             self._root_limits_toggle.setEnabled(False)
             self._root_limits_toggle.setFocusPolicy(Qt.NoFocus)
             self._root_limits_toggle.toggled.connect(self._on_root_limits)
@@ -925,6 +934,13 @@ class QtCanvas(QWidget):
             self._fist_correction_toggle.toggled.connect(
                 lambda enabled: getattr(controller, '_on_fist_correction_changed', lambda _: None)(enabled))
             pose_layout.addWidget(self._fist_correction_toggle, 1, 1)
+            self._parallel_adduct_toggle = QCheckBox()
+            self._parallel_adduct_toggle.setChecked(True)
+            self._parallel_adduct_toggle.setEnabled(False)
+            self._parallel_adduct_toggle.setFocusPolicy(Qt.NoFocus)
+            self._parallel_adduct_toggle.toggled.connect(
+                lambda enabled: getattr(controller, '_on_parallel_adduct_changed', lambda _: None)(enabled))
+            pose_layout.addWidget(self._parallel_adduct_toggle, 2, 0)
             top_layout.addWidget(pose_controls)
             if callable(getattr(controller, '_on_contact_controls_changed', None)):
                 self._contact_toggle = QCheckBox()
@@ -1148,6 +1164,11 @@ class QtCanvas(QWidget):
             self._root_limits_blending_toggle.setToolTip(L(
                 '平展时保持完整四指约束，沿本次标定的对指动作线性减弱，到达对指时解除这层约束。关闭恢复固定约束。佩戴补偿与单轴约束不变；对后续解算生效。',
                 'Keep full finger limits when open; relax them linearly toward calibrated opposition, reaching zero at opposition. Off restores fixed limits. Wearing compensation and hinge constraints stay enabled. Applies to subsequent solved frames.'))
+        if getattr(self, '_parallel_adduct_toggle', None) is not None:
+            self._parallel_adduct_toggle.setText(L('并指贴合', 'Finger adduction'))
+            self._parallel_adduct_toggle.setToolTip(L(
+                '伸直时把四指外展对齐到一次并拢伸直采样，指尖横向间距回到指根间距。弯曲后这层偏移淡出。与四指关节约束互不替代，对后续解算与录制生效。',
+                'While extended, shift four-finger spread to a sampled side-by-side pose so tip spacing matches the knuckles. The offset fades as the fingers curl. Independent of the joint-limit switch. Applies to subsequent solved frames and recordings.'))
         if self._fist_correction_toggle is not None:
             self._fist_correction_toggle.setText(L('握拳预制修正', 'Fist preset correction'))
             self._fist_correction_toggle.setToolTip(L(
@@ -1237,6 +1258,9 @@ class QtCanvas(QWidget):
             self._replay_button.setText(L("录制回放", "Recording playback"))
 
     def _on_replay_button(self) -> None:
+        if (getattr(self._controller, "recording_state", None) in {"recording", "saving", "failed"}
+                or getattr(self._controller, "_record_action_requested", None) == "start"):
+            return
         if self._replay_active:
             self._recording_replay.raise_()
             self._recording_replay.activateWindow()

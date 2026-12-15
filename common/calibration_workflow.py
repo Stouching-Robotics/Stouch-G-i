@@ -7,7 +7,7 @@ from common.enums import (MoCapCalibrateRootType as Root,
 ROOT_CAPTURES = ('root_level', 'root_up', 'root_down', 'root_roll', 'root_yaw')
 CONTACT_CAPTURES = ('contact_index', 'contact_middle', 'contact_ring', 'contact_little')
 INSTALLATION_STEPS = ('installation_open', 'installation_compute')
-DERIVED_FINE_STEPS = ('contact_compute', 'verify_open')
+DERIVED_FINE_STEPS = ('contact_compute', 'parallel_adduct', 'verify_open')
 
 
 def step_id(flow, trigger):
@@ -21,6 +21,7 @@ def step_id(flow, trigger):
                   Shape.RING: 'contact_ring', Shape.LITTLE: 'contact_little',
                   Shape.CALC: 'contact_compute', Shape.VERIFY_OPEN: 'verify_open'},
         'fist': {Fist.CAPTURE: 'fist_capture', Fist.CALC: 'fist_capture'},
+        'adduct': {'capture': 'parallel_adduct'},
     }
     flow = 'shape' if flow == 'contact' else flow
     try:
@@ -32,7 +33,7 @@ def step_id(flow, trigger):
 def invalidated_step_ids(identifier, workflow='simplified'):
     if workflow not in ('full', 'simplified'):
         raise ValueError('calibration workflow must be full or simplified')
-    fine = set(CONTACT_CAPTURES) | {'contact_compute', 'fist_capture', 'verify_open'}
+    fine = set(CONTACT_CAPTURES) | {'contact_compute', 'parallel_adduct', 'fist_capture', 'verify_open'}
     if identifier == 'root_level':
         return set(ROOT_CAPTURES) | {'root_compute'} | set(INSTALLATION_STEPS) | fine
     if identifier in ROOT_CAPTURES or identifier == 'root_compute':
@@ -44,7 +45,9 @@ def invalidated_step_ids(identifier, workflow='simplified'):
     if identifier in CONTACT_CAPTURES:
         return {identifier, 'contact_compute', 'verify_open'}
     if identifier == 'contact_compute':
-        return {'contact_compute', 'verify_open'}
+        return {'contact_compute', 'parallel_adduct', 'verify_open'}
+    if identifier == 'parallel_adduct':
+        return {'parallel_adduct'}
     if identifier == 'fist_capture':
         return {'fist_capture', 'verify_open'}
     if identifier == 'verify_open':

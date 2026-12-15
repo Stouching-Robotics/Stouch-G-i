@@ -25,7 +25,7 @@ frame's newton force matrix; it does not rotate with the view and the [ / ] keys
 resize it.
 On exit (including Ctrl+C) the view is saved.
 
-Dependencies match the lite version: numpy scipy opencv-python PySide6.
+Dependencies match the lite version: numpy scipy PySide6 PySide6.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ import types
 import warnings
 
 import numpy as np
-import cv2
+from gui import qt_raster as cv2
 from scipy.spatial.transform import Rotation as R
 
 
@@ -460,7 +460,6 @@ def _draw_hand_mesh(img, cam, vertices, faces) -> bool:
         (verts - cam.pos) @ cam.up,
         z,
     ], axis=1)
-    face_depth = z[faces].mean(axis=1)
     face_ok = finite[faces].all(axis=1)
     face_camera_pts = camera_pts[faces]
     face_normals = np.cross(
@@ -476,19 +475,11 @@ def _draw_hand_mesh(img, cam, vertices, faces) -> bool:
     face_colors = (
         face_shades[:, None] * np.asarray(HAND_MESH_BGR, np.float64)[None, :]
     ).astype(np.int32)
-    projected_faces = np.round(pts[faces]).astype(np.int32)
-    # Precompute colours once per frame instead of tuple()/int() per face.
-    color_list = [tuple(int(c) for c in rgb) for rgb in face_colors]
-    # Use LINE_8, not LINE_AA.  The MANO mesh is 1538 small triangles, so the
-    # anti-aliased fill re-samples every edge pixel ~16x and turns ~3000 fills
-    # per frame (two hands) into a 5-10x slowdown, dropping the 60 Hz preview
-    # to ~15-33 FPS.  Plain fill keeps the mesh at the display rate with no
-    # visible loss on a hand that is re-rendered every frame.
-    for face_index in np.argsort(face_depth)[::-1]:
-        if not face_ok[face_index]:
-            continue
-        cv2.fillConvexPoly(
-            img, projected_faces[face_index], color_list[face_index], cv2.LINE_8)
+    visible = faces[face_ok]
+    if len(visible):
+        from gui.mesh_backend import draw_mesh
+        projected = np.round(pts[visible]).astype(np.int32)
+        draw_mesh(img, projected, z[visible], face_colors[face_ok])
     return True
 
 
@@ -592,6 +583,9 @@ class Live3DViewer:
     """Live viewer with a spherical camera (grid + axes + hand rotate together).
 
     Middle-drag: 360° free rotation (horizontal -> yaw, vertical -> elev)
+    right-drag: rotate only the hand model under the pointer in screen space
+    (camera stays fixed; horizontal -> left/right turn, vertical -> up/down
+    tip).  With two hands, each is rotated independently.
     wheel: zoom dist | left-drag: pan
     e/c: roll (about the view axis) | a/d/w/s: fine-tune yaw/elev
     r: reset view | v: save view | q/ESC: quit and save
@@ -640,6 +634,9 @@ class Live3DViewer:
         # world axes remain unchanged.  All UI increments use the fixed axes
         # actually drawn by this viewer.
         self._model_control_rotation = R.identity()
+        # Right-drag rotates a single hand.  Kept per slot so dragging one hand
+        # never moves the other; None means that hand has not been dragged.
+        self._hand_drag_rotations: list[R | None] = [None, None]
         self._model_control_sensitivity_index = 1
         self.title = f"{title} V{APP_VERSION}"
         self._show_title_in_canvas = bool(show_title_in_canvas)
@@ -697,6 +694,10 @@ class Live3DViewer:
         self._orbit_start: tuple[int, int] | None = None
         self._yaw_at_orbit: float = 0.0
         self._elev_at_orbit: float = 0.0
+        self._model_drag_start: tuple[int, int] | None = None
+        # Hand slot chosen when a right-drag begins; fixed for the drag's
+        # lifetime so live data cannot make the target jump between hands.
+        self._model_drag_slot: int | None = None
         self._last_tick_s: float | None = None
         # Tactile overlay: 16x16 finger-force matrix in newtons, fixed 2D panel in the lower-left corner (does not rotate with the view)
         self.tactile_frame: np.ndarray | None = None
@@ -859,6 +860,11 @@ class Live3DViewer:
             self._orbit_start = (x, y)
             self._yaw_at_orbit = self.view.yaw
             self._elev_at_orbit = self.view.elev
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            # Right button down: record the origin and pick the hand under the
+            # pointer.  Only that hand will follow the drag; the other stays put.
+            self._model_drag_start = (x, y)
+            self._model_drag_slot = self._hand_slot_at(x, y)
         elif event == cv2.EVENT_MOUSEMOVE:
             if self._orbit_start is not None and (flags & cv2.EVENT_FLAG_MBUTTON):
                 # Middle-drag: horizontal -> 360° yaw orbit, vertical -> elev pitch (clamped to ±89° to avoid flipping)
@@ -870,6 +876,22 @@ class Live3DViewer:
                     self._elev_at_orbit - dy * self.ORBIT_DEG_PER_PX,
                     -89.0, 89.0))
                 self._redraw_requested = True
+            elif self._model_drag_start is not None and (flags & cv2.EVENT_FLAG_RBUTTON):
+                # Right-drag: rotate only the grabbed hand (camera/grid/axes
+                # stay fixed), in screen space so horizontal drag turns the
+                # hand left/right and vertical drag tips it up/down.
+                dx = float(x - self._model_drag_start[0])
+                dy = float(y - self._model_drag_start[1])
+                cam = self._camera()
+                if dx:
+                    self._apply_hand_drag_rotation(
+                        self._model_drag_slot, cam.up,
+                        dx * self.ORBIT_DEG_PER_PX)
+                if dy:
+                    self._apply_hand_drag_rotation(
+                        self._model_drag_slot, cam.right,
+                        dy * self.ORBIT_DEG_PER_PX)
+                self._model_drag_start = (x, y)
             elif self._drag_start is not None and (flags & cv2.EVENT_FLAG_LBUTTON):
                 self.view.pan_px[0] = self._pan_at_drag[0] + float(x - self._drag_start[0])
                 self.view.pan_px[1] = self._pan_at_drag[1] + float(y - self._drag_start[1])
@@ -878,6 +900,9 @@ class Live3DViewer:
             self._drag_start = None
         elif event == cv2.EVENT_MBUTTONUP:
             self._orbit_start = None
+        elif event == cv2.EVENT_RBUTTONUP:
+            self._model_drag_start = None
+            self._model_drag_slot = None
 
     def _view_control_step(self, direction: str) -> None:
         """Rotate only the hand model; repeated presses are driven by Qt."""
@@ -922,12 +947,55 @@ class Live3DViewer:
         self._model_control_rotation = delta * self._model_control_rotation
         self._redraw_requested = True
 
+    def _apply_hand_drag_rotation(
+            self, slot: int | None, axis: np.ndarray,
+            angle_deg: float) -> None:
+        """Accumulate a right-drag rotation for one hand only."""
+        if slot is None or not angle_deg:
+            return
+        delta = R.from_rotvec(
+            np.asarray(axis, dtype=float) * np.deg2rad(float(angle_deg)))
+        current = self._hand_drag_rotations[slot]
+        self._hand_drag_rotations[slot] = (
+            delta * (current if current is not None else R.identity()))
+        self._redraw_requested = True
+
+    def _hand_slot_at(self, x: int, y: int) -> int | None:
+        """Hand slot under a right-button press, or None when the pointer misses."""
+        slots = np.asarray(self._controlled_display_slots(), dtype=np.float32)
+        present = [index for index, slot in enumerate(slots)
+                   if np.isfinite(slot).all()]
+        if not present:
+            return None
+        if len(present) == 1:
+            return present[0]
+        camera = self._camera()
+        point = np.array([float(x), float(y)])
+        candidates: list[tuple[float, int]] = []
+        for index in present:
+            points, depth = camera.project(slots[index])
+            valid = (np.isfinite(points).all(axis=1)
+                     & np.isfinite(depth) & (depth > 0))
+            if not valid.any():
+                continue
+            projected = points[valid]
+            distance = float(np.min(np.linalg.norm(projected - point, axis=1)))
+            extent = float(np.hypot(np.ptp(projected[:, 0]), np.ptp(projected[:, 1])))
+            if distance <= max(48.0, 0.75 * extent):
+                candidates.append((distance, index))
+        if not candidates:
+            return None
+        return min(candidates)[1]
+
     def _view_control_reset(self) -> None:
         """Return to exactly the camera/model state captured at window open."""
         for key in ("yaw", "elev", "roll", "dist"):
             setattr(self.view, key, float(self._initial_view[key]))
         self.view.pan_px = list(self._initial_view["pan_px"])
         self._model_control_rotation = R.identity()
+        self._hand_drag_rotations = [None, None]
+        self._model_drag_start = None
+        self._model_drag_slot = None
         self._model_control_sensitivity_index = 1
         self._redraw_requested = True
 
@@ -1023,6 +1091,11 @@ class Live3DViewer:
         return slots
 
     @staticmethod
+    def _hand_pivot(slot: np.ndarray) -> np.ndarray:
+        """Palm centre of one hand: mean of its four finger MCP joints."""
+        return np.mean(np.asarray(slot, dtype=np.float32)[[5, 9, 13, 17]], axis=0)
+
+    @staticmethod
     def _model_control_pivot(slots: np.ndarray) -> np.ndarray:
         """Use one wrist, or the midpoint of two wrists, as model pivot."""
         wrists = [slot[0] for slot in np.asarray(slots)
@@ -1114,10 +1187,15 @@ class Live3DViewer:
         pivot = (Live3DViewer._model_control_pivot(slots) if replay is not None
                  else self._model_control_pivot(slots))
         for index, slot in enumerate(slots):
-            if np.isfinite(slot).all():
-                slots[index] = (
-                    self._model_control_rotation.apply(slot - pivot) + pivot
-                ).astype(np.float32)
+            if not np.isfinite(slot).all():
+                continue
+            drag = self._hand_drag_rotations[index]
+            if drag is not None:
+                palm = self._hand_pivot(slot)
+                slot = drag.apply(slot - palm) + palm
+            slots[index] = (
+                self._model_control_rotation.apply(slot - pivot) + pivot
+            ).astype(np.float32)
         return slots
 
     def _controlled_display_mesh_slots(self) -> list[np.ndarray | None]:
@@ -1129,11 +1207,16 @@ class Live3DViewer:
         result: list[np.ndarray | None] = [None, None]
         meshes = replay["meshes"] if replay is not None else self._display_mesh_slots()
         for index, mesh in enumerate(meshes):
-            if mesh is not None and np.isfinite(mesh).all():
-                points = np.asarray(mesh, dtype=np.float32).reshape(-1, 3)
-                result[index] = (
-                    self._model_control_rotation.apply(points - pivot) + pivot
-                ).astype(np.float32)
+            if mesh is None or not np.isfinite(mesh).all():
+                continue
+            points = np.asarray(mesh, dtype=np.float32).reshape(-1, 3)
+            drag = self._hand_drag_rotations[index]
+            if drag is not None and np.isfinite(source_slots[index]).all():
+                palm = self._hand_pivot(source_slots[index])
+                points = drag.apply(points - palm) + palm
+            result[index] = (
+                self._model_control_rotation.apply(points - pivot) + pivot
+            ).astype(np.float32)
         return result
 
     def _grid_basis(self) -> np.ndarray | None:
@@ -1158,10 +1241,10 @@ class Live3DViewer:
         # Bottom-anchored: only the distance from the edge follows the canvas,
         # the font size does not (see render_frame_live on size).
         put_text(img, L(
-            "方向盘/外圈=旋转手模 中键拖=旋转相机 滚轮=缩放 左键拖=平移 "
-            "r=复位 v=保存 [ / ]=触觉大小 q=退出",
-            "pad/ring=rotate model M-drag=rotate camera wheel=zoom L-drag=pan "
-            "r=reset v=save [ / ]=tactile size q=quit"),
+            "方向盘/外圈=旋转手模 中键拖=旋转相机 右键拖=单手旋转 "
+            "滚轮=缩放 左键拖=平移 r=复位 v=保存 [ / ]=触觉大小 q=退出",
+            "pad/ring=rotate model M-drag=rotate camera R-drag=rotate one hand "
+            "wheel=zoom L-drag=pan r=reset v=save [ / ]=tactile size q=quit"),
             (16, h - 40), 0.45, (200, 195, 185), 1)
         put_text(img, L("3D 单位: 米; 腕部相对", "3D units: metres; wrist-relative"),
                  (16, h - 16), 0.55, (200, 195, 185), 1)
@@ -1343,6 +1426,17 @@ class Live3DViewer:
 
     def _on_root_limits_blending_changed(self, enabled):
         callback = getattr(self, '_root_limits_blending_callback', None)
+        if callback is not None:
+            callback(bool(enabled))
+
+    def bind_parallel_adduct(self, callback):
+        self._parallel_adduct_callback = callback
+        toggle = self._qcanvas._parallel_adduct_toggle
+        toggle.setEnabled(True)
+        callback(toggle.isChecked())
+
+    def _on_parallel_adduct_changed(self, enabled):
+        callback = getattr(self, '_parallel_adduct_callback', None)
         if callback is not None:
             callback(bool(enabled))
 
@@ -1637,6 +1731,7 @@ def main(argv=None) -> int:
         viewer.bind_root_limits(source.set_root_limits_enabled)
         viewer.bind_root_limits_blending(source.set_root_limits_blending_enabled)
         viewer.bind_fist_correction(source.set_fist_correction_enabled)
+        viewer.bind_parallel_adduct(source.set_parallel_adduct_enabled)
         viewer.bind_contact_controls(
             source.set_contact_controls,
             experimental=backend.get('pose_postprocess') == 'gesture-retarget-v1',
@@ -1646,7 +1741,7 @@ def main(argv=None) -> int:
     print(f"Link: {info.link_kind} {info.port} [{info.serial_number}]")
     print("Pipeline: open_glove -> Glove.read -> 21 keypoints + newton force")
     print("Tactile: HandFrame.force_n -> 16x16 live panel (newtons)")
-    print("Controls: middle-drag rotate, wheel zoom, left-drag pan, "
+    print("Controls: middle-drag rotate, right-drag rotate one hand, wheel zoom, left-drag pan, "
           "a/d/w/s orbit, e/c roll, r reset, v save, q/ESC quit.")
 
     start_wait_s = time.monotonic()

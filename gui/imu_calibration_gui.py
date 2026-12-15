@@ -112,6 +112,7 @@ class CalibrationStep:
     flow: str
     trigger: object
     preview_index: int | None = None
+    preview_path: str | None = None
 
 
 def _yaw_step(side: str) -> CalibrationStep:
@@ -141,7 +142,8 @@ def _yaw_step(side: str) -> CalibrationStep:
 
 
 def calibration_steps(side: str, workflow: str = "simplified",
-                      include_return_open: bool = False) -> tuple[CalibrationStep, ...]:
+                      include_return_open: bool = False,
+                      include_parallel_adduct: bool = True) -> tuple[CalibrationStep, ...]:
     """Guided calibration steps; the root yaw step is per-side (palm-facing grip)."""
     yaw = _yaw_step(side)
     full = (
@@ -237,6 +239,16 @@ def calibration_steps(side: str, workflow: str = "simplified",
               "constraints."),
             L("计算", "Compute"), "shape", MoCapCalibrateShapeType.CALC),
         CalibrationStep(
+            L("并指贴合 - 四指伸直并拢", "Adduction - Fingers Together"),
+            L("四指伸直并拢，指缝贴合，拇指自然放松。",
+              "Straighten and bring the four fingers together so the sides touch. "
+              "Relax the thumb."),
+            L("保持并拢伸直并静止。采集后自动计算该手的并指补偿。",
+              "Hold the straight, adducted pose still. This hand's adduct offsets "
+              "are calculated after the capture."),
+            L("采集并计算", "Capture and Compute"), "adduct", "capture",
+            preview_path="dual_parallel_adduct.png"),
+        CalibrationStep(
             L("握拳标定 - 四指弯曲", "Fist Calibration - Four-Finger Curl"),
             L("四指（食/中/无名/小指）弯曲握拳，拇指自然放松、不参与。",
               "Curl the four fingers (index/middle/ring/little) into a fist; "
@@ -255,10 +267,16 @@ def calibration_steps(side: str, workflow: str = "simplified",
               "open-hand check may be skipped; the result remains unverified."),
             L("采集并验证", "Capture and Verify"), "shape", MoCapCalibrateShapeType.VERIFY_OPEN),
     )
-    full = tuple(replace(step, preview_index=i) for i, step in enumerate(full))
-    if workflow == "full":
-        return full
-    if workflow != "simplified":
+    numbered = []
+    preview = 0
+    for step in full:
+        if step.preview_path:
+            numbered.append(step)
+        else:
+            numbered.append(replace(step, preview_index=preview))
+            preview += 1
+    full = tuple(numbered)
+    if workflow not in ("full", "simplified"):
         raise ValueError(f"Unknown calibration workflow: {workflow}")
     level = replace(full[0],
         instruction=L("手背朝上，五指伸直自然张开，手掌平展并与地面平行。",
@@ -269,8 +287,13 @@ def calibration_steps(side: str, workflow: str = "simplified",
         title=L("计算指根与安装标定", "Compute Root and Installation Calibration"),
         hold=L("使用平展和指尖朝上数据计算指根及安装标定。",
                "Use the level and fingertips-up captures to compute root and installation calibration."))
-    selected = (level, full[1], compute, *full[8:14])
-    return selected + ((full[14],) if include_return_open else ())
+    selected = (level, full[1], compute, *full[8:15])
+    steps = selected + ((full[15],) if include_return_open else ())
+    if workflow == "full":
+        steps = full
+    if not include_parallel_adduct:
+        steps = tuple(step for step in steps if step.flow != "adduct")
+    return steps
 
 
 # Root turns in guided order.  Each entry maps a capture trigger to the hand
@@ -890,7 +913,8 @@ class CalibrationController:
         # 单手套连接时若版本号手型与所选不一致，自动纠正；双手套模式关闭。
         self.auto_correct_side = True
         self._steps = calibration_steps(self.side, getattr(self.args, "calibration_workflow", "simplified"),
-                                        getattr(self.args, "include_return_open", False))
+                                        getattr(self.args, "include_return_open", False),
+                                        getattr(self.args, "include_parallel_adduct", True))
         self.backend: ImuCalibrationCLI | None = None
         self.output = self._default_output(args.side)
         self.connected = False
@@ -1026,7 +1050,8 @@ class CalibrationController:
                     side = detected
                     self.side = detected
                     self._steps = calibration_steps(detected, getattr(self.args, "calibration_workflow", "simplified"),
-                                                    getattr(self.args, "include_return_open", False))
+                                                    getattr(self.args, "include_return_open", False),
+                                        getattr(self.args, "include_parallel_adduct", True))
                     self.output = self._default_output(detected)
                     self.locked_side = detected
                     continue
@@ -1071,7 +1096,8 @@ class CalibrationController:
         """Rebuild the step list in the newly selected language."""
         with self._lock:
             self._steps = calibration_steps(self.side, getattr(self.args, "calibration_workflow", "simplified"),
-                                        getattr(self.args, "include_return_open", False))
+                                        getattr(self.args, "include_return_open", False),
+                                        getattr(self.args, "include_parallel_adduct", True))
 
     def reset_pose_wait(self) -> None:
         """Require a fresh presentation after a retry, navigation or reconnect."""
@@ -1356,7 +1382,8 @@ class CalibrationController:
         before_revision = backend.hand.mano_state.calibration_result_revision
         callback = getattr(backend.hand, {"root": "update_root_calibrator",
                     "installation": "update_installation_calibrator",
-                    "fist": "update_fist_calibrator"}.get(step.flow, "update_shape_calibrator"))
+                    "fist": "update_fist_calibrator",
+                    "adduct": "update_parallel_adduct"}.get(step.flow, "update_shape_calibrator"))
         trigger = MoCapCalibrateFistType.CALC if solve_only else step.trigger
         with self._compute_lock if computing else nullcontext():
             with _CALIBRATION_COMPUTE_LOCK if serial_compute else nullcontext():
@@ -1619,6 +1646,7 @@ class CalibrationController:
             payload["tool"] = "imu_calibration_gui"
             path = write_calibration_output(
                 self.output, payload, force=self.replace_output)
+            backend.hand.commit_parallel_adduct()
             with self._lock:
                 self.saved_path = path
                 self._status = (
@@ -2652,6 +2680,8 @@ class BimanualCalibrationController:
             for payload in payloads.values():
                 payload["tool"] = "imu_calibration_gui"
             saved = write_calibration_outputs(paths, payloads, force=self.replace_output)
+            for hand in self.hands.values():
+                hand.backend.hand.commit_parallel_adduct()
         except Exception as exc:
             self.report_error(str(exc))
             return False
@@ -2885,6 +2915,7 @@ def _parse_args(argv=None):
         validate_hand2mm_runtime()
     except RuntimeError as exc:
         parser.error(str(exc))
+    args.include_parallel_adduct = True
     return args
 
 
@@ -3041,11 +3072,15 @@ class CalibrationWindow(QWidget):
         self._return_open_check = QCheckBox()
         self._return_open_check.setChecked(getattr(self._args, "include_return_open", False))
         left_layout.addWidget(self._return_open_check)
+        self._parallel_adduct_check = QCheckBox()
+        self._parallel_adduct_check.setChecked(getattr(self._args, "include_parallel_adduct", True))
+        left_layout.addWidget(self._parallel_adduct_check)
         self._workflow_hint = self._muted("")
         self._wrap(self._workflow_hint)
         left_layout.addWidget(self._workflow_hint)
         self._workflow_combo.currentIndexChanged.connect(self._workflow_changed)
         self._return_open_check.toggled.connect(self._workflow_changed)
+        self._parallel_adduct_check.toggled.connect(self._workflow_changed)
 
         self._mode_label = QLabel()
         left_layout.addWidget(self._mode_label)
@@ -3318,6 +3353,7 @@ class CalibrationWindow(QWidget):
         self._workflow_combo.setItemText(0, L("完整流程", "Full workflow"))
         self._workflow_combo.setItemText(1, L("简化流程", "Simplified workflow"))
         self._return_open_check.setText(L("末尾增加平展验证", "Include final open-hand verification"))
+        self._parallel_adduct_check.setText(L("进行并指标定", "Include finger-adduction calibration"))
         self._workflow_hint.setText(L("不选择末尾验证时结果标记为未验证。", "Without the final check, the result is marked unverified."))
         self._mode_label.setText(L("标定模式", "Calibration Mode"))
         self._mode_combo.setItemText(0, L("单手标定", "Single Hand"))
@@ -3392,22 +3428,37 @@ class CalibrationWindow(QWidget):
         controller.rms_threshold = float(self._rms_threshold_spin.value())
         controller.replace_output = self._replace_check.isChecked()
         controller._auto_stable_since = None
+        self._apply_parallel_adduct_choice(controller)
+
+    def _apply_parallel_adduct_choice(self, controller) -> None:
+        """Skip adduct capture and leave that JSON section empty when unchecked."""
+        enabled = bool(getattr(controller.args, "include_parallel_adduct", True))
+        hand = getattr(getattr(controller, "backend", None), "hand", None)
+        if hand is None:
+            return
+        hand.include_parallel_adduct = enabled
+        if not enabled:
+            hand._pending_adduct = None
 
     def _workflow_changed(self, *_args) -> None:
         # Keep the selected plan stable while acquisition or computation runs.
         if self._pending or any(c.busy for c in self._owned_controllers()) or (self._dual_controller is not None and self._dual_controller._busy):
-            for widget in (self._workflow_combo, self._return_open_check):
+            for widget in (self._workflow_combo, self._return_open_check, self._parallel_adduct_check):
                 widget.blockSignals(True)
             self._workflow_combo.setCurrentIndex(1 if getattr(self._args, "calibration_workflow", "simplified") == "simplified" else 0)
             self._return_open_check.setChecked(getattr(self._args, "include_return_open", False))
-            for widget in (self._workflow_combo, self._return_open_check):
+            self._parallel_adduct_check.setChecked(getattr(self._args, "include_parallel_adduct", True))
+            for widget in (self._workflow_combo, self._return_open_check, self._parallel_adduct_check):
                 widget.blockSignals(False)
             return
         self._args.calibration_workflow = self._workflow_combo.currentData()
         self._args.include_return_open = self._return_open_check.isChecked()
+        self._args.include_parallel_adduct = self._parallel_adduct_check.isChecked()
         for controller in self._owned_controllers():
             controller.args.calibration_workflow = self._args.calibration_workflow
             controller.args.include_return_open = self._args.include_return_open
+            controller.args.include_parallel_adduct = self._args.include_parallel_adduct
+            self._apply_parallel_adduct_choice(controller)
             if controller.backend is not None:
                 controller.backend.hand.set_calibration_workflow(
                     self._args.calibration_workflow,
@@ -4089,6 +4140,7 @@ class CalibrationWindow(QWidget):
         if hasattr(self, "_workflow_combo"):
             self._workflow_combo.setEnabled(unlocked)
             self._return_open_check.setEnabled(unlocked and self._workflow_combo.currentData() == "simplified")
+            self._parallel_adduct_check.setEnabled(unlocked)
         self._refresh_btn.setEnabled(not busy)
         self._disconnect_btn.setEnabled(
             not busy and not self._pending and bool(self._gloves))
@@ -4253,6 +4305,29 @@ class CalibrationWindow(QWidget):
                 f"{label} {readout}</span>")
         return "<br/>".join(lines)
 
+    def _show_named_preview(self, state: dict, filename: str, dual: bool) -> None:
+        key = ("named", filename, "dual" if dual else state["side"])
+        if key == self._shown_preview_key:
+            if state["session_started"] and not state["busy"]:
+                self._active_controller().mark_pose_presented()
+            return
+        try:
+            bgr = self._preview.render_named_bgr(filename)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._shown_preview_key = None
+            self._preview_bgr = None
+            self._preview_label.clear()
+            self._active_controller().reject_pose_presentation(str(exc))
+            return
+        self._preview_bgr = bgr
+        if not self._set_preview_pixmap():
+            return
+        self._shown_preview_key = key
+        self._preview_caption.setText(L("并指贴合参考 | 四指伸直并拢",
+                                        "Adduction reference | straighten and close the four fingers"))
+        if state["session_started"] and not state["busy"]:
+            self._active_controller().mark_pose_presented()
+
     def _apply_preview(self, state: dict) -> None:
         preview_index = state["current_step"]
         active = self._active_controller()
@@ -4285,6 +4360,12 @@ class CalibrationWindow(QWidget):
             return
         self._compute_hint.hide()
         shown_step = steps[preview_index]
+        if shown_step.preview_path:
+            filename = shown_step.preview_path
+            if not dual and filename == "dual_parallel_adduct.png":
+                filename = f"single_{state['side']}_parallel_adduct.png"
+            self._show_named_preview(state, filename, dual)
+            return
         if shown_step.trigger == MoCapCalibrateShapeType.VERIFY_OPEN:
             preview_index = 6
         elif shown_step.preview_index is not None:

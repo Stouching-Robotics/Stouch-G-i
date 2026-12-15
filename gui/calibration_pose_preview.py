@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
@@ -675,6 +675,21 @@ class CalibrationPosePreview:
             image = cv2.resize(
                 image, (PREVIEW_WIDTH, PREVIEW_HEIGHT),
                 interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(image)
+
+    def render_named_bgr(self, filename: str) -> np.ndarray:
+        """Load one preview placed beside the numbered step images."""
+        path = _FIST_STATIC_DIR / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing calibration preview image: {path}")
+        image = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"cannot decode calibration preview: {path}")
+        expected = (PREVIEW_HEIGHT, PREVIEW_WIDTH, 3)
+        if image.shape != expected or image.dtype != np.uint8:
+            raise ValueError(
+                f"invalid calibration preview {path}: "
+                f"expected uint8 {expected}, got {image.dtype} {image.shape}")
         return np.ascontiguousarray(image)
 
     def render_bgr(self, side: str, step_index: int) -> np.ndarray:

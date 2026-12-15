@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 
 from algorithm.lite.hand import HandNumpy

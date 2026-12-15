@@ -35,7 +35,7 @@ class HandSolver:
             return self._impl.neutral_joints()
 
     def set_root_limits_enabled(self, enabled: bool) -> None:
-        """Enable four-finger twist/spread and flexion limits (default True)."""
+        """Enable four-finger twist/spread and flexion limits (default False)."""
         self._impl.set_root_limits_enabled(enabled)
 
     def set_root_limits_blending_enabled(self, enabled: bool) -> None:
@@ -45,6 +45,10 @@ class HandSolver:
     def set_fist_correction_enabled(self, enabled: bool) -> None:
         """Correct the four fingers near the sampled fist; preserve independent thumb motion."""
         self._impl.set_fist_correction_enabled(enabled)
+
+    def set_parallel_adduct_enabled(self, enabled: bool) -> None:
+        """Add the calibrated together-finger spread offset on the four MCP joints."""
+        self._impl.set_parallel_adduct_enabled(enabled)
 
     def set_contact_controls(self, enabled: bool, blend: float = 1.0) -> None:
         """Control original runtime attraction (including solved recordings)."""

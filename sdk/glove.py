@@ -799,7 +799,7 @@ class Glove:
         return self._impl.neutral_joints()
 
     def set_root_limits_enabled(self, enabled: bool) -> None:
-        """Enable four-finger twist/spread and flexion limits (default True)."""
+        """Enable four-finger twist/spread and flexion limits (default False)."""
         self._impl.solver.set_root_limits_enabled(enabled)
 
     def set_root_limits_blending_enabled(self, enabled: bool) -> None:
@@ -809,6 +809,10 @@ class Glove:
     def set_fist_correction_enabled(self, enabled: bool) -> None:
         """Enable four-finger fist correction; the thumb keeps its independent motion."""
         self._impl.solver.set_fist_correction_enabled(enabled)
+
+    def set_parallel_adduct_enabled(self, enabled: bool) -> None:
+        """Enable the calibrated together-finger spread offset."""
+        self._impl.solver.set_parallel_adduct_enabled(enabled)
 
     def set_contact_controls(self, enabled: bool, blend: float = 1.0) -> None:
         """Apply attraction controls to subsequent solved frames."""

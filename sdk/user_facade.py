@@ -242,6 +242,10 @@ class UserGlove:
         """Apply the calibrated fist correction near the sampled fist."""
         self._inner.set_fist_correction_enabled(enabled)
 
+    def set_parallel_adduct_enabled(self, enabled: bool) -> None:
+        """Apply the calibrated together-finger spread offset."""
+        self._inner.set_parallel_adduct_enabled(enabled)
+
     def set_contact_controls(self, enabled: bool, blend: float = 1.0) -> None:
         """Enable contact assistance at the requested blend from zero to one."""
         self._inner.set_contact_controls(enabled, blend)

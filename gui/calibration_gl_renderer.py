@@ -56,11 +56,15 @@ void main() {
 '''
 
 
-class CalibrationGLRenderer:
+class OffscreenRenderer:
+    """Shared GL context, framebuffer and guarded readback on the GUI thread."""
+    clear_color = (0., 0., 0., 0.)
+    uniforms = ()
+
     def __init__(self, *, samples=4):
         app = QGuiApplication.instance()
         if app is None or QThread.currentThread() != app.thread():
-            raise RuntimeError('Calibration OpenGL requires the GUI thread')
+            raise RuntimeError('Offscreen OpenGL requires the GUI thread')
         self._context = self._surface = self._program = self._buffer = self._fbo = None
         self._samples = samples
         previous = QOpenGLContext.currentContext()
@@ -90,17 +94,16 @@ class CalibrationGLRenderer:
                     'gdi generic', 'swiftshader', 'microsoft basic render driver')):
                 raise RuntimeError('OpenGL reports a software rasterizer; using CPU compatibility')
             self._program = QOpenGLShaderProgram()
-            for kind, source in ((QOpenGLShader.ShaderTypeBit.Vertex, _VERTEX),
-                                 (QOpenGLShader.ShaderTypeBit.Fragment, _FRAGMENT)):
+            for kind, source in ((QOpenGLShader.ShaderTypeBit.Vertex, self.vertex_shader),
+                                 (QOpenGLShader.ShaderTypeBit.Fragment, self.fragment_shader)):
                 if not self._program.addShaderFromSourceCode(kind, source):
-                    raise RuntimeError('Calibration shader compilation failed: ' + self._program.log())
+                    raise RuntimeError('Offscreen shader compilation failed: ' + self._program.log())
             if not self._program.link():
-                raise RuntimeError('Calibration shader link failed: ' + self._program.log())
-            self._uniforms = {name: self._program.uniformLocation(name) for name in
-                ('u_mode', 'u_bias', 'u_viewport', 'u_zmap', 'u_target_range')}
+                raise RuntimeError('Offscreen shader link failed: ' + self._program.log())
+            self._uniforms = {name: self._program.uniformLocation(name) for name in self.uniforms}
             self._buffer = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
             if not self._buffer.create():
-                raise RuntimeError('Calibration vertex buffer creation failed')
+                raise RuntimeError('Offscreen vertex buffer creation failed')
         except Exception:
             self.close()
             raise
@@ -109,6 +112,93 @@ class CalibrationGLRenderer:
                 self._context.doneCurrent()
             if previous is not None and previous.isValid() and previous_surface is not None:
                 previous.makeCurrent(previous_surface)
+
+    def render(self, target_px, live_px, faces, width, height):
+        if QThread.currentThread() != self._context.thread():
+            raise RuntimeError('Offscreen OpenGL rendering requires the GUI thread')
+        if not self._context.isValid():
+            raise RuntimeError('Offscreen OpenGL context was lost')
+        previous = QOpenGLContext.currentContext()
+        previous_surface = previous.surface() if previous is not None else None
+        made_current = False
+        try:
+            made_current = self._context.makeCurrent(self._surface)
+            if not made_current:
+                raise RuntimeError('Cannot make offscreen OpenGL context current')
+            if self._fbo is None or self._fbo.width() != width or self._fbo.height() != height:
+                for samples in dict.fromkeys((self._samples, 0)):
+                    fmt = QOpenGLFramebufferObjectFormat()
+                    fmt.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
+                    fmt.setInternalTextureFormat(0x8058)  # RGBA8
+                    fmt.setSamples(samples)
+                    self._fbo = QOpenGLFramebufferObject(width, height, fmt)
+                    if self._fbo.isValid():
+                        break
+                    # Unsupported antialiasing should not reject an otherwise
+                    # usable older GPU. Retry a plain depth framebuffer.
+                    for _ in range(8):
+                        if not self._gl.glGetError():
+                            break
+                self.info['samples'] = self._fbo.format().samples()
+            if not self._fbo.isValid() or not self._fbo.bind():
+                raise RuntimeError('Offscreen framebuffer creation/bind failed')
+            gl = self._gl
+            gl.glViewport(0, 0, width, height)
+            gl.glClearColor(*self.clear_color)
+            gl.glColorMask(True, True, True, True)
+            gl.glDepthMask(True)
+            gl.glClear(0x00004000 | 0x00000100)
+            gl.glEnable(0x0b71)  # DEPTH_TEST
+            gl.glEnable(0x809d)  # MULTISAMPLE (harmless for a plain framebuffer).
+            if not self._program.bind():
+                raise RuntimeError('Offscreen shader bind failed')
+            self._draw(target_px, live_px, faces, width, height)
+            self._buffer.release()
+            self._program.release()
+            gl.glDepthMask(True)
+            error = gl.glGetError()
+            if error:
+                raise RuntimeError(f'Offscreen OpenGL draw failed (0x{error:x})')
+            image = self._fbo.toImage()
+            self._fbo.release()
+            if image.isNull() or gl.glGetError():
+                raise RuntimeError('Offscreen OpenGL readback failed')
+            return image
+        finally:
+            if made_current:
+                self._context.doneCurrent()
+            if previous is not None and previous.isValid() and previous_surface is not None:
+                previous.makeCurrent(previous_surface)
+
+    def close(self):
+        context = self._context
+        if context is None:
+            return
+        previous = QOpenGLContext.currentContext()
+        previous_surface = previous.surface() if previous is not None else None
+        current = context.isValid() and self._surface is not None and context.makeCurrent(self._surface)
+        try:
+            if current:
+                self._fbo = None
+                if self._buffer is not None:
+                    self._buffer.destroy()
+        finally:
+            self._fbo = self._buffer = self._program = None
+            if current:
+                context.doneCurrent()
+            if self._surface is not None:
+                self._surface.destroy()
+            self._surface = self._context = None
+            if (previous is not None and previous is not context and previous.isValid()
+                    and previous_surface is not None):
+                previous.makeCurrent(previous_surface)
+
+
+class CalibrationGLRenderer(OffscreenRenderer):
+    vertex_shader = _VERTEX
+    fragment_shader = _FRAGMENT
+    uniforms = ('u_mode', 'u_bias', 'u_viewport', 'u_zmap', 'u_target_range')
+    clear_color = (24. / 255., 31. / 255., 45. / 255., 1.)
 
     def _vertices(self, points, faces, *, target):
         triangles = points[faces]
@@ -157,94 +247,17 @@ class CalibrationGLRenderer:
         gl.glBlendFunc(1, 0x0303)  # Premultiplied ONE, ONE_MINUS_SRC_ALPHA.
         gl.glDrawArrays(0x0004, 0, len(vertices))
 
-    def render(self, target_px, live_px, faces, width, height):
-        if QThread.currentThread() != self._context.thread():
-            raise RuntimeError('Calibration OpenGL rendering requires the GUI thread')
-        if not self._context.isValid():
-            raise RuntimeError('Calibration OpenGL context was lost')
-        previous = QOpenGLContext.currentContext()
-        previous_surface = previous.surface() if previous is not None else None
-        made_current = False
-        try:
-            made_current = self._context.makeCurrent(self._surface)
-            if not made_current:
-                raise RuntimeError('Cannot make calibration OpenGL context current')
-            target = np.asarray(target_px, dtype=float)
-            live = None if live_px is None else np.asarray(live_px, dtype=float)
-            faces = np.asarray(faces, dtype=int)
-            if self._fbo is None or self._fbo.width() != width or self._fbo.height() != height:
-                for samples in dict.fromkeys((self._samples, 0)):
-                    fmt = QOpenGLFramebufferObjectFormat()
-                    fmt.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
-                    fmt.setInternalTextureFormat(0x8058)  # RGBA8
-                    fmt.setSamples(samples)
-                    self._fbo = QOpenGLFramebufferObject(width, height, fmt)
-                    if self._fbo.isValid():
-                        break
-                    # Unsupported antialiasing should not reject an otherwise
-                    # usable older GPU. Retry a plain depth framebuffer.
-                    for _ in range(8):
-                        if not self._gl.glGetError():
-                            break
-                self.info['samples'] = self._fbo.format().samples()
-            if not self._fbo.isValid() or not self._fbo.bind():
-                raise RuntimeError('Calibration framebuffer creation/bind failed')
-            gl = self._gl
-            gl.glViewport(0, 0, width, height)
-            gl.glClearColor(24. / 255., 31. / 255., 45. / 255., 1.)
-            gl.glColorMask(True, True, True, True)
-            gl.glDepthMask(True)
-            gl.glClear(0x00004000 | 0x00000100)
-            gl.glEnable(0x0b71)  # DEPTH_TEST
-            gl.glEnable(0x809d)  # MULTISAMPLE (harmless for a plain framebuffer).
-            if not self._program.bind():
-                raise RuntimeError('Calibration shader bind failed')
-            depths = target[:, 2] if live is None else np.r_[target[:, 2], live[:, 2]]
-            low, high = float(depths.min()), float(depths.max())
-            scale = 1.8 / max(high - low, 1.)
-            self._program.setUniformValue(self._uniforms['u_viewport'], QVector2D(width, height))
-            self._program.setUniformValue(self._uniforms['u_zmap'], QVector2D((high + low) * .5, scale))
-            self._program.setUniformValue(self._uniforms['u_target_range'], QVector2D(float(target[:, 2].min()), float(target[:, 2].max())))
-            if live is not None:
-                self._surface_pass(self._vertices(live, faces, target=False), target=False, bias=0.)
-            span = max(float(np.ptp(target[:, 2])), float(np.ptp(live[:, 2])) if live is not None else 0., 1.)
-            self._surface_pass(self._vertices(target, faces, target=True), target=True, bias=span * 1e-5 * scale)
-            self._buffer.release()
-            self._program.release()
-            gl.glDepthMask(True)
-            error = gl.glGetError()
-            if error:
-                raise RuntimeError(f'Calibration OpenGL draw failed (0x{error:x})')
-            image = self._fbo.toImage()
-            self._fbo.release()
-            if image.isNull() or gl.glGetError():
-                raise RuntimeError('Calibration OpenGL readback failed')
-            return image
-        finally:
-            if made_current:
-                self._context.doneCurrent()
-            if previous is not None and previous.isValid() and previous_surface is not None:
-                previous.makeCurrent(previous_surface)
-
-    def close(self):
-        context = self._context
-        if context is None:
-            return
-        previous = QOpenGLContext.currentContext()
-        previous_surface = previous.surface() if previous is not None else None
-        current = context.isValid() and self._surface is not None and context.makeCurrent(self._surface)
-        try:
-            if current:
-                self._fbo = None
-                if self._buffer is not None:
-                    self._buffer.destroy()
-        finally:
-            self._fbo = self._buffer = self._program = None
-            if current:
-                context.doneCurrent()
-            if self._surface is not None:
-                self._surface.destroy()
-            self._surface = self._context = None
-            if (previous is not None and previous is not context and previous.isValid()
-                    and previous_surface is not None):
-                previous.makeCurrent(previous_surface)
+    def _draw(self, target_px, live_px, faces, width, height):
+        target = np.asarray(target_px, dtype=float)
+        live = None if live_px is None else np.asarray(live_px, dtype=float)
+        faces = np.asarray(faces, dtype=int)
+        depths = target[:, 2] if live is None else np.r_[target[:, 2], live[:, 2]]
+        low, high = float(depths.min()), float(depths.max())
+        scale = 1.8 / max(high - low, 1.)
+        self._program.setUniformValue(self._uniforms['u_viewport'], QVector2D(width, height))
+        self._program.setUniformValue(self._uniforms['u_zmap'], QVector2D((high + low) * .5, scale))
+        self._program.setUniformValue(self._uniforms['u_target_range'], QVector2D(float(target[:, 2].min()), float(target[:, 2].max())))
+        if live is not None:
+            self._surface_pass(self._vertices(live, faces, target=False), target=False, bias=0.)
+        span = max(float(np.ptp(target[:, 2])), float(np.ptp(live[:, 2])) if live is not None else 0., 1.)
+        self._surface_pass(self._vertices(target, faces, target=True), target=True, bias=span * 1e-5 * scale)

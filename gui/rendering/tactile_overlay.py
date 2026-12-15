@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 
 from gui.rendering.tactile import (

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 
 

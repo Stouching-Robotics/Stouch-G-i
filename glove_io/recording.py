@@ -22,8 +22,21 @@ from glove_io.session import (
 
 try:
     import polars as pl
-except ImportError:  # pragma: no cover - recording is optional
+except ModuleNotFoundError as exc:
+    if exc.name != "polars":
+        raise
     pl = None
+    try:
+        from glove_io import arrow_recording
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyarrow":
+            raise
+        arrow_recording = None
+        _WRITE_ERRORS = ()
+    else:
+        _WRITE_ERRORS = arrow_recording.WRITE_ERRORS
+else:
+    _WRITE_ERRORS = (pl.exceptions.PolarsError,)
 
 
 def _vec(value, width: int, dtype=np.float32) -> np.ndarray:
@@ -49,7 +62,7 @@ def _atomic_parquet_path(destination: Path):
         os.close(fd)
         try:
             yield temporary
-        except pl.exceptions.PolarsError as exc:
+        except _WRITE_ERRORS as exc:
             raise OSError(f"Cannot write recording to {destination}: {exc}") from exc
         os.replace(temporary, destination)
     finally:
@@ -139,8 +152,8 @@ class KeypointParquetRecorder:
 
     def __init__(self, output_path, episode_index: int = 0,
                  task_index: int = 0, checkpoint_frames: int = 600):
-        if pl is None:
-            raise RuntimeError("recording requires polars")
+        if pl is None and arrow_recording is None:
+            raise RuntimeError("recording requires polars or pyarrow")
         self.output_path = Path(output_path)
         self.episode_index = int(episode_index)
         self.task_index = int(task_index)
@@ -201,48 +214,37 @@ class KeypointParquetRecorder:
             "observation.keypoints.hand_3d_smoothed": _vec(smoothed, 126),
         }
 
-    @staticmethod
-    def _column(rows: list[dict], name, dtype, width: int):
-        """One ``Array`` column, stacked in C rather than walked in Python.
-
-        ``np.stack`` + polars' 2-D numpy path is ~17x faster than handing
-        polars a list of per-row lists, and -- the part that matters while a
-        take is running -- it does not spend the whole conversion holding the
-        GIL, so the GUI thread keeps its timeslice.
-        """
-        return pl.Series(name, np.stack([row[name] for row in rows]),
-                         dtype=pl.Array(dtype, width))
+    def _columns(self):
+        """Ordered (name, element type, fixed width or None) for both writers."""
+        yield "episode_index", int, None
+        yield "frame_index", int, None
+        yield "timestamp", np.float32, None
+        yield "task_index", int, None
+        yield "observation.keypoints.stereo_left", np.float32, 84
+        yield "observation.keypoints.stereo_right", np.float32, 84
+        yield "observation.keypoints.hand_3d", np.float32, 126
+        yield "observation.keypoints.reprojection_error", np.float32, 2
+        yield "observation.keypoints.hand_0_present", bool, None
+        yield "observation.keypoints.hand_1_present", bool, None
+        yield "observation.keypoints.hand_0_label", str, None
+        yield "observation.keypoints.hand_1_label", str, None
+        yield "observation.keypoints.stage2", bool, 2
+        yield "observation.keypoints.propagated", bool, 2
+        yield "action", np.float32, 1
+        yield "observation.keypoints.hand_3d_smoothed", np.float32, 126
 
     def _series(self, rows: list[dict]):
-        def values(name):
-            return [row[name] for row in rows]
-
-        return [
-            pl.Series("episode_index", values("episode_index"), dtype=pl.Int64),
-            pl.Series("frame_index", values("frame_index"), dtype=pl.Int64),
-            pl.Series("timestamp", values("timestamp"), dtype=pl.Float32),
-            pl.Series("task_index", values("task_index"), dtype=pl.Int64),
-            self._column(rows, "observation.keypoints.stereo_left", pl.Float32, 84),
-            self._column(rows, "observation.keypoints.stereo_right", pl.Float32, 84),
-            self._column(rows, "observation.keypoints.hand_3d", pl.Float32, 126),
-            self._column(
-                rows, "observation.keypoints.reprojection_error", pl.Float32, 2),
-            pl.Series("observation.keypoints.hand_0_present",
-                      values("observation.keypoints.hand_0_present"),
-                      dtype=pl.Boolean),
-            pl.Series("observation.keypoints.hand_1_present",
-                      values("observation.keypoints.hand_1_present"),
-                      dtype=pl.Boolean),
-            pl.Series("observation.keypoints.hand_0_label",
-                      values("observation.keypoints.hand_0_label"), dtype=pl.String),
-            pl.Series("observation.keypoints.hand_1_label",
-                      values("observation.keypoints.hand_1_label"), dtype=pl.String),
-            self._column(rows, "observation.keypoints.stage2", pl.Boolean, 2),
-            self._column(rows, "observation.keypoints.propagated", pl.Boolean, 2),
-            self._column(rows, "action", pl.Float32, 1),
-            self._column(
-                rows, "observation.keypoints.hand_3d_smoothed", pl.Float32, 126),
-        ]
+        types = {int: pl.Int64, np.float32: pl.Float32, bool: pl.Boolean, str: pl.String}
+        series = []
+        for name, kind, width in self._columns():
+            values = [row[name] for row in rows]
+            dtype = types[kind]
+            if width is not None:
+                # Keep wide vectors on the fast NumPy path.
+                values = np.stack(values)
+                dtype = pl.Array(dtype, width)
+            series.append(pl.Series(name, values, dtype=dtype))
+        return series
 
     def _append_row(self, row: dict) -> None:
         timestamp_s = float(row["timestamp"])
@@ -332,6 +334,9 @@ class KeypointParquetRecorder:
 
     def _write_parquet(self, rows: list[dict], destination: Path) -> None:
         with _atomic_parquet_path(destination) as temporary:
+            if pl is None:
+                arrow_recording.write_batch(temporary, rows, self._columns())
+                return
             pl.DataFrame(self._series(rows)).write_parquet(
                 temporary, compression="zstd", statistics=True)
 
@@ -342,6 +347,9 @@ class KeypointParquetRecorder:
             return
 
         with _atomic_parquet_path(self.output_path) as temporary:
+            if pl is None:
+                arrow_recording.merge_parts(temporary, sources, self._MAX_BATCH_FRAMES)
+                return
             pl.scan_parquet(
                 sources, parallel="none", low_memory=True, glob=False,
                 hive_partitioning=False,
@@ -435,22 +443,16 @@ class KeypointParquetRecorderWithIMU(KeypointParquetRecorder):
                                      else np.full(256, np.nan, np.float32))
         self._append_row(row)
 
-    def _series(self, rows: list[dict]):
-        series = super()._series(rows)
-        series.extend([
-            self._column(rows, self.IMU_COL, pl.Float32, 64),
-            self._column(rows, self.TACTILE_COL, pl.Float32, 256),
-            pl.Series(self.SERIAL_COL,
-                      [row[self.SERIAL_COL] for row in rows], dtype=pl.String),
-            self._column(rows, self.RAW_IMU_COL, pl.Float32, 64),
-            self._column(rows, self.RAW_PRESENT_COL, pl.Boolean, 16),
-            self._column(rows, self.RAW_VALID_COL, pl.Boolean, 16),
-            pl.Series(self.RAW_TIMESTAMP_COL,
-                      [row[self.RAW_TIMESTAMP_COL] for row in rows],
-                      dtype=pl.Int64),
-            self._column(rows, self.RAW_TACTILE_COL, pl.Float32, 256),
-        ])
-        return series
+    def _columns(self):
+        yield from super()._columns()
+        yield self.IMU_COL, np.float32, 64
+        yield self.TACTILE_COL, np.float32, 256
+        yield self.SERIAL_COL, str, None
+        yield self.RAW_IMU_COL, np.float32, 64
+        yield self.RAW_PRESENT_COL, bool, 16
+        yield self.RAW_VALID_COL, bool, 16
+        yield self.RAW_TIMESTAMP_COL, int, None
+        yield self.RAW_TACTILE_COL, np.float32, 256
 
 
 class BimanualRecorder(KeypointParquetRecorder):
@@ -524,24 +526,18 @@ class BimanualRecorder(KeypointParquetRecorder):
                 getattr(runtime, "device_fps", 0.0) or 0.0)
         return row
 
-    def _series(self, rows: list[dict]):
-        series = super()._series(rows)
-        for name, dimension in self.EXTRA_DIMS.items():
-            series.append(self._column(rows, name, pl.Float32, dimension))
-        for name, dimension in self.BOOL_DIMS.items():
-            series.append(self._column(rows, name, pl.Boolean, dimension))
+    def _columns(self):
+        yield from super()._columns()
+        for name, width in self.EXTRA_DIMS.items():
+            yield name, np.float32, width
+        for name, width in self.BOOL_DIMS.items():
+            yield name, bool, width
         for side in ("left", "right"):
-            name = f"observation.imu.{side}.device_timestamp_us"
-            series.append(pl.Series(
-                name, [row[name] for row in rows], dtype=pl.Int64))
+            yield f"observation.imu.{side}.device_timestamp_us", int, None
         for side in ("left", "right"):
-            name = f"observation.device.{side}.serial"
-            series.append(pl.Series(
-                name, [row[name] for row in rows], dtype=pl.String))
+            yield f"observation.device.{side}.serial", str, None
         for name in self.RATE_COLS:
-            series.append(pl.Series(
-                name, [row[name] for row in rows], dtype=pl.Float32))
-        return series
+            yield name, np.float32, None
 
 
 class BimanualRecordingSession:

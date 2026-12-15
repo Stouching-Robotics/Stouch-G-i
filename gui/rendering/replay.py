@@ -3,7 +3,7 @@
 
 The renderer uses a rotating or static perspective camera, per-finger colors,
 depth shading, a ground grid, and optional left/right tactile panels.  It only
-depends on NumPy, OpenCV, and Polars; no camera hardware is required.
+depends on NumPy, PySide6, and Polars; no camera hardware is required.
 
 New recordings include ``session.json`` beside the Parquet file.  View,
 sample-rate, hand-side, and bimanual layout metadata are restored when present;
@@ -24,9 +24,7 @@ from pathlib import Path
 import re
 import sys
 
-import cv2
 import numpy as np
-import polars as pl
 from scipy.spatial.transform import Rotation as R
 
 def _sdk_root(start):
@@ -43,6 +41,11 @@ ROOT = PROJECT_ROOT
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from glove_io.parquet_reader import (
+    PARQUET_ERRORS, ReplayFile, array_column as _array_column, frame_array as _frame_array,
+)
+from gui import qt_raster as cv2  # noqa: E402
+from gui.rendering.video_writer import VideoWriterError, open_mp4_writer  # noqa: E402
 from gui.live_3d import (  # noqa: E402
     align_left_to_right_reference,
     apply_hand_display_rotation,
@@ -98,19 +101,32 @@ FINGER_BGR = [
 FINGER_NAMES = ["thumb", "index", "middle", "ring", "pinky"]
 
 
+def _frame_order(columns):
+    """Stable frame order, with null indices first as in Polars sort."""
+    if "frame_index" not in columns:
+        return None
+    ids = np.asarray(columns["frame_index"])
+    if ids.dtype.kind == "O":
+        # Do not cast nullable 64-bit sequence numbers through float.
+        positions = sorted(range(len(ids)), key=lambda i: (ids[i] is not None, ids[i]))
+        return np.asarray(positions, dtype=np.int64)
+    if np.all(ids[:-1] <= ids[1:]):
+        return None
+    return np.argsort(ids, kind="stable")
+
+
 def load(path, smooth) -> tuple[np.ndarray, list[str], list[str]]:
-    return _load_keypoints(_read_recording_table(Path(path)), smooth)
+    return _load_keypoints(_read_recording_table(Path(path), smooth=smooth, tactile=False), smooth)
 
 
-def _load_keypoints(df: pl.DataFrame, smooth: bool):
-    col = _SM if smooth and _SM in df.columns else _COL
-    arr = np.asarray(df[col].to_list(), np.float32).reshape(-1, N_HANDS, N_KPTS, 3)
-    order = None
-    if "frame_index" in df.columns:
-        order = np.argsort(df["frame_index"].to_numpy(), kind="stable")
+def _load_keypoints(df: dict, smooth: bool):
+    col = _SM if _SM in df and (smooth or _COL not in df) else _COL
+    arr = _array_column(df[col], (N_HANDS, N_KPTS, 3))
+    order = _frame_order(df)
+    if order is not None:
         arr = arr[order]
     def lab(c):
-        values = df[c].to_list() if c in df.columns else [""] * arr.shape[0]
+        values = list(df[c]) if c in df else [""] * arr.shape[0]
         return [values[index] for index in order] if order is not None else values
     return arr, lab("observation.keypoints.hand_0_label"), \
         lab("observation.keypoints.hand_1_label")
@@ -118,20 +134,17 @@ def _load_keypoints(df: pl.DataFrame, smooth: bool):
 
 def load_tactile(path) -> dict[str, np.ndarray | None]:
     """Load processed 16x16 tactile frames in recording frame order."""
-    return _load_tactile(_read_recording_table(Path(path)))
+    return _load_tactile(_read_recording_table(Path(path), smooth=None))
 
 
-def _load_tactile(df: pl.DataFrame) -> dict[str, np.ndarray | None]:
-    order = None
-    if "frame_index" in df.columns:
-        order = np.argsort(df["frame_index"].to_numpy(), kind="stable")
+def _load_tactile(df: dict) -> dict[str, np.ndarray | None]:
+    order = _frame_order(df)
     result: dict[str, np.ndarray | None] = {}
     for side, column in _TACTILE_COLUMNS.items():
-        if column not in df.columns:
+        if column not in df:
             result[side] = None
             continue
-        values = np.asarray(df[column].to_numpy(), dtype=np.float32).reshape(
-            -1, 16, 16)
+        values = _array_column(df[column], (16, 16))
         result[side] = values[order] if order is not None else values
     return result
 
@@ -201,6 +214,10 @@ def _bimanual_replay_layout(initial, metadata, separation_m):
         display.get("right_root_rotvec_sign", [1.0, 1.0, 1.0]),
         dtype=float).reshape(3)
 
+    corrections = display.get("startup_corrections")
+    if corrections is not None:
+        corrections = R.from_matrix(np.asarray(corrections, dtype=float).reshape(2, 3, 3))
+
     def place(frame):
         valid = _valid_palms(frame)
         if fixed_rotations is None:
@@ -229,9 +246,15 @@ def _bimanual_replay_layout(initial, metadata, separation_m):
                     stable[slot] = remap_hand_root_motion(
                         stable[slot], targets[slot], signs)
             frame_anchor_axis = anchor_axis
-        return place_hands_at_wrist_anchors(
+        placed = place_hands_at_wrist_anchors(
             stable, separation_m=separation_m,
             anchor_axis=frame_anchor_axis)
+        if corrections is not None:
+            for slot in range(2):
+                if valid[slot]:
+                    wrist = placed[slot, 0].copy()
+                    placed[slot] = corrections[slot].apply(placed[slot] - wrist) + wrist
+        return placed
 
     return place, targets
 
@@ -453,89 +476,48 @@ def _recording_sources(source: Path) -> tuple[list[Path], dict]:
     raise ValueError(f"Select a Parquet file in this folder: {folder}")
 
 
-def _frame_array(value, shape):
-    """Decode a row, retaining valid hands when another nested hand is null."""
-    if value is None:
-        return None
-    try:
-        return np.asarray(value, dtype=np.float32).reshape(shape).copy()
-    except (TypeError, ValueError):
-        pass
-    if len(shape) < 2:
-        return None
-    try:
-        if len(value) != shape[0]:
-            return None
-    except TypeError:
-        return None
-    result = np.full(shape, np.nan, dtype=np.float32)
-    for slot, part in enumerate(value):
-        if part is None:
-            continue
-        try:
-            result[slot] = np.asarray(part, dtype=np.float32).reshape(shape[1:])
-        except (TypeError, ValueError):
-            continue
-    return result
-
-
-def _array_column(series, shape):
-    values = (series.to_numpy() if isinstance(series.dtype, pl.Array)
-              else series.to_list())
-    try:
-        return np.asarray(values, dtype=np.float32).reshape(len(series), *shape)
-    except (TypeError, ValueError):
-        output = np.full((len(series), *shape), np.nan, dtype=np.float32)
-        for index, value in enumerate(series.to_list()):
-            decoded = _frame_array(value, shape)
-            if decoded is not None:
-                output[index] = decoded
-        return output
-
-
 @dataclass
 class _ReplayChunk:
-    _rows: pl.LazyFrame
+    rows: ReplayFile
     columns: set[str]
     count: int
     timestamps: np.ndarray | None
-    path: Path
+    order: np.ndarray | None = None
+
+    path: Path | None = None
     frame_bounds: tuple[int, int] | None = None
     published: tuple[Path, int] | None = None
 
-    @property
-    def rows(self) -> pl.LazyFrame:
-        # A save in another window can consolidate and remove an open batch.
-        if self.published is not None and not self.path.is_file():
-            path, offset = self.published
-            return pl.scan_parquet(path, glob=False, hive_partitioning=False).slice(
-                offset, self.count)
-        return self._rows
-
     @classmethod
-    def open(cls, path: Path):
-        # Read only scalar index columns at open. Pose/tactile pages are
-        # projected and read on demand, even in a long single-file take.
-        rows = pl.scan_parquet(path, glob=False, hive_partitioning=False)
-        columns = set(rows.collect_schema().names())
+    def open(cls, path: Path, *, timeline=True):
+        rows = ReplayFile(path)
+        columns = rows.columns
         if _COL not in columns and _SM not in columns:
             raise ValueError(f"No recorded hand keypoints in {path.name}")
-        fields = [name for name in ("frame_index", "timestamp") if name in columns]
-        if not fields:
-            return cls(rows, columns, rows.select(pl.len()).collect().item(), None, path)
-        index = rows.select(fields).collect()
-        if "frame_index" in fields and not index["frame_index"].is_sorted():
-            index = index.sort("frame_index", maintain_order=True)
-            rows = rows.sort("frame_index", maintain_order=True)
-        timestamps = index["timestamp"].cast(pl.Float64).to_numpy() if "timestamp" in fields else None
+        fields = ["frame_index"] if "frame_index" in columns else []
+        if timeline and "timestamp" in columns:
+            fields.append("timestamp")
+        index = rows.read(fields) if fields else {}
+        order = _frame_order(index)
+        rows.release_cache()
+        timestamps = None
+        if "timestamp" in index:
+            timestamps = np.asarray(index["timestamp"], dtype=np.float64)
+            if order is not None:
+                timestamps = timestamps[order]
         bounds = None
-        if "frame_index" in fields and index.height:
-            frames = index["frame_index"]
-            if frames.dtype.is_integer() and not frames.null_count():
-                if (frames.diff().drop_nulls() == 1).all():
-                    bounds = int(frames[0]), int(frames[-1])
-        # Cap reads to the rows indexed at open, even if another process saves later.
-        return cls(rows.slice(0, index.height), columns, index.height, timestamps, path, bounds)
+        if rows.count and "frame_index" in index:
+            ids = np.asarray(index["frame_index"])
+            if ids.dtype.kind in "iu":
+                if order is not None:
+                    ids = ids[order]
+                if np.all(np.diff(ids) == 1):
+                    bounds = int(ids[0]), int(ids[-1])
+        return cls(rows, columns, rows.count, timestamps, order, path, bounds)
+
+    def page(self, fields, start, length=_PAGE_FRAMES):
+        return self.rows.read(fields, start, min(length, self.count - start),
+                              order=self.order, published=self.published)
 
     def keypoint_column(self, smooth: bool) -> str:
         return _SM if _COL not in self.columns or (smooth and _SM in self.columns) else _COL
@@ -543,26 +525,30 @@ class _ReplayChunk:
     def first_pose(self, slot: int, smooth: bool) -> np.ndarray | None:
         column = self.keypoint_column(smooth)
         flag = _PRESENT_COLUMNS[slot]
-        rows = self.rows
-        if flag in self.columns:
-            rows = rows.filter(pl.col(flag))
-        keys = rows.filter(pl.col(column).is_not_null()).select(column)
         for start in range(0, self.count, _PAGE_FRAMES):
-            page = keys.slice(start, _PAGE_FRAMES).collect()
-            if page.is_empty():
-                break
+            present = None
+            if flag in self.columns:
+                present = np.asarray(self.page([flag], start)[flag], dtype=bool)
+                if not present.any():
+                    continue
+            page = self.page([column], start)
             poses = _array_column(page[column], (N_HANDS, N_KPTS, 3))[:, slot]
-            complete = np.flatnonzero(_valid_palms(poses))
+            valid = _valid_palms(poses)
+            if present is not None:
+                valid &= present
+            complete = np.flatnonzero(valid)
             if complete.size:
                 return poses[complete[0]].copy()
         return None
 
 
-def _open_recording_chunks(path: Path, parts: list[Path], metadata: dict) -> list[_ReplayChunk]:
-    prefix = _ReplayChunk.open(path) if path.is_file() else None
+def _open_recording_chunks(
+    path: Path, parts: list[Path], metadata: dict, *, timeline=True,
+) -> list[_ReplayChunk]:
+    prefix = _ReplayChunk.open(path, timeline=timeline) if path.is_file() else None
     if not parts and prefix is None:
         # Preserve the normal read error when the selected recording disappears.
-        return [_ReplayChunk.open(path)]
+        return [_ReplayChunk.open(path, timeline=timeline)]
     chunks = [prefix] if prefix is not None and prefix.count else []
     if not parts:
         return chunks
@@ -578,10 +564,10 @@ def _open_recording_chunks(path: Path, parts: list[Path], metadata: dict) -> lis
         first_index, last_index = 0, -1
     for part in parts:
         try:
-            batch = _ReplayChunk.open(part)
-        except (OSError, ValueError, pl.exceptions.PolarsError):
+            batch = _ReplayChunk.open(part, timeline=timeline)
+        except PARQUET_ERRORS:
             if not part.is_file() and path.is_file():
-                published = _ReplayChunk.open(path)
+                published = _ReplayChunk.open(path, timeline=timeline)
                 if published.count > (prefix.count if prefix is not None else 0):
                     return [published]
             break
@@ -599,14 +585,38 @@ def _open_recording_chunks(path: Path, parts: list[Path], metadata: dict) -> lis
     return chunks
 
 
-def _read_recording_table(path: Path) -> pl.DataFrame:
+def _read_recording_table(path: Path, *, smooth=False, tactile=True) -> dict:
+    """Project one pose source (None for tactile only) and optional pressure."""
     parts = _staged_parts(path)
+    if parts:
+        chunks = _open_recording_chunks(path, parts, playback_metadata(path), timeline=False)
+        if not chunks:
+            raise ValueError("Recording contains no keypoint frames")
+        columns = chunks[0].columns
+    else:
+        rows = ReplayFile(path)
+        columns = rows.columns
+    fields = {"frame_index"}
+    if smooth is not None:
+        fields.update(_LABEL_COLUMNS)
+        fields.add(_SM if _COL not in columns or (smooth and _SM in columns) else _COL)
+    if tactile:
+        fields.update(_TACTILE_COLUMNS.values())
+    fields &= columns
     if not parts:
-        return pl.read_parquet(path)
-    chunks = _open_recording_chunks(path, parts, playback_metadata(path))
-    if not chunks:
-        raise ValueError("Recording contains no keypoint frames")
-    return pl.concat([chunk.rows.collect() for chunk in chunks])
+        return rows.read(fields)
+    pages = [chunk.page(fields, 0, chunk.count) for chunk in chunks]
+    if len(pages) == 1:
+        return pages[0]
+    result = {}
+    for field in fields:
+        arrays = [page[field] for page in pages]
+        if all(isinstance(a, np.ndarray) and a.shape[1:] == arrays[0].shape[1:]
+               for a in arrays):
+            result[field] = np.concatenate(arrays)
+        else:
+            result[field] = [row for array in arrays for row in array]
+    return result
 
 
 @dataclass(frozen=True)
@@ -681,6 +691,7 @@ class ReplayRecording:
                 continue
             for chunk in self._chunks:
                 pose = chunk.first_pose(slot, self._smooth)
+                chunk.rows.release_cache()
                 if pose is not None:
                     initial[slot] = pose
                     break
@@ -701,11 +712,22 @@ class ReplayRecording:
         self._camera = Camera(self.initial_view["yaw"], self.initial_view["elev"], dist,
                               roll_deg=self.initial_view["roll"], pan_px=self.initial_view["pan_px"])
         self._grid_r = max(0.1, dist * 0.5)
+        self._active_chunk = None
         self._page_id = None
         self._page = None
         self._viewport_page_id = None
         self._viewport_page = None
         self._recorded_meshes = None
+
+    def _activate_chunk(self, chunk_id):
+        chunk = self._chunks[chunk_id]
+        if self._active_chunk is not chunk:
+            if self._active_chunk is not None:
+                self._active_chunk.rows.release_cache()
+            self._page_id = self._page = None
+            self._viewport_page_id = self._viewport_page = None
+            self._active_chunk = chunk
+        return chunk
 
     @property
     def frame_count(self) -> int:
@@ -737,7 +759,7 @@ class ReplayRecording:
         if not 0 <= index < self.frame_count:
             raise IndexError(index)
         chunk_id = bisect_right(self._starts, index) - 1
-        chunk = self._chunks[chunk_id]
+        chunk = self._activate_chunk(chunk_id)
         row = index - self._starts[chunk_id]
         page_start = (row // _PAGE_FRAMES) * _PAGE_FRAMES
         if self._viewport_page_id != (chunk_id, page_start):
@@ -747,14 +769,14 @@ class ReplayRecording:
                          *_TACTILE_COLUMNS.values(), *_RAW_TACTILE_COLUMNS.values(),
                          *_IMU_COLUMNS.values(), "observation.imu.quaternion"}
             fields = [name for name in requested if name in chunk.columns]
-            data = chunk.rows.select(fields).slice(page_start, _PAGE_FRAMES).collect()
+            data = chunk.page(fields, page_start)
             self._viewport_page = (column, data)
             self._viewport_page_id = chunk_id, page_start
         column, data = self._viewport_page
         item = int(row - page_start)
 
         def vector(name, shape, *, allow_nonfinite=False):
-            if name not in data.columns:
+            if name not in data:
                 return None
             value = data[name][item]
             if value is None:
@@ -768,28 +790,28 @@ class ReplayRecording:
         if joints is None:
             joints = np.full((2, 21, 3), np.nan, np.float32)
         smooth = vector(_SM, (2, 21, 3), allow_nonfinite=True)
-        if display and self._smooth and _SM in data.columns:
+        if display and self._smooth and _SM in data:
             joints = smooth if smooth is not None else np.full((2, 21, 3), np.nan, np.float32)
         inferred = _valid_palms(joints)
-        present = tuple(bool(data[name][item]) if name in data.columns
+        present = tuple(bool(data[name][item]) if name in data
                         else bool(inferred[slot])
                         for slot, name in enumerate(_PRESENT_COLUMNS))
         valid = tuple(bool(present[slot] and inferred[slot]) for slot in range(2))
-        labels = tuple(str(data[name][item] or "") if name in data.columns else ""
+        labels = tuple(str(data[name][item] or "") if name in data else ""
                        for name in _LABEL_COLUMNS)
         pressure = {side: vector(name, (16, 16)) for side, name in _TACTILE_COLUMNS.items()}
         pressure_raw = {side: vector(name, (16, 16)) for side, name in _RAW_TACTILE_COLUMNS.items()}
         imu = {}
         for side, name in _IMU_COLUMNS.items():
-            if side == "right" and name not in data.columns:
+            if side == "right" and name not in data:
                 name = "observation.imu.quaternion"
             imu[side] = vector(name, (16, 4))
 
         def flags(name):
-            if name not in data.columns or data[name][item] is None:
+            if name not in data or data[name][item] is None:
                 return None
             values = data[name][item]
-            if isinstance(values, pl.Series) and values.dtype == pl.Boolean and len(values) == 2:
+            if np.shape(values) == (2,) and np.asarray(values).dtype.kind == 'b':
                 return tuple(bool(value) for value in values)
             return None
 
@@ -814,18 +836,16 @@ class ReplayRecording:
         if not 0 <= index < self.frame_count:
             raise IndexError(index)
         chunk_id = bisect_right(self._starts, index) - 1
-        chunk = self._chunks[chunk_id]
+        chunk = self._activate_chunk(chunk_id)
         row = index - self._starts[chunk_id]
         page_start = (row // _PAGE_FRAMES) * _PAGE_FRAMES
         if self._page_id != (chunk_id, page_start, pressure):
             column = chunk.keypoint_column(self._smooth)
             optional = (*_LABEL_COLUMNS, *_TACTILE_COLUMNS.values()) if pressure else _LABEL_COLUMNS
-            data = chunk.rows.select(
-                column, *(name for name in optional if name in chunk.columns)
-            ).slice(page_start, _PAGE_FRAMES).collect()
+            data = chunk.page([column, *(name for name in optional if name in chunk.columns)], page_start)
             self._page = (
                 _array_column(data[column], (N_HANDS, N_KPTS, 3)),
-                [data[name].to_list() if name in data else [""] * data.height
+                [list(data[name]) if name in data else [""] * len(data[column])
                  for name in _LABEL_COLUMNS],
                 {side: _array_column(data[name], (16, 16)) if name in data else None
                  for side, name in _TACTILE_COLUMNS.items()},
@@ -912,7 +932,7 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
         raise SystemExit(f"Error: file does not exist: {args.input}")
 
     metadata = playback_metadata(source)
-    table = _read_recording_table(source)
+    table = _read_recording_table(source, smooth=args.smooth, tactile=not args.no_tactile)
     kpts, lab0, lab1 = _load_keypoints(table, args.smooth)
     if not len(kpts):
         raise SystemExit("Error: recording contains no keypoint frames")
@@ -1030,19 +1050,16 @@ def main(argv=None, required_hands: tuple[str, ...] = (),
         return
 
     out = args.out or str(Path(args.input).resolve().parent / "preview.mp4")
-    vw = cv2.VideoWriter(
-        out, cv2.VideoWriter_fourcc(*"mp4v"), fps_value, (W, H))
-    if not vw.isOpened():
-        raise SystemExit(f"Error: cannot create MP4: {out}")
     try:
-        for i in range(n):
-            camera = cam_at(i)
-            vw.write(render_frame(layout_at(kpts[i], camera), lab0[i], lab1[i],
-                                  i, n, camera, title, grid_r, grid_basis,
-                                  tactile_at(i), args.tactile_threshold,
-                                  args.tactile_scale))
-    finally:
-        vw.release()
+        with open_mp4_writer(out, fps_value, (W, H)) as write_frame:
+            for i in range(n):
+                camera = cam_at(i)
+                write_frame(render_frame(
+                    layout_at(kpts[i], camera), lab0[i], lab1[i],
+                    i, n, camera, title, grid_r, grid_basis,
+                    tactile_at(i), args.tactile_threshold, args.tactile_scale))
+    except VideoWriterError as exc:
+        raise SystemExit(f"Error: cannot create MP4: {out} ({exc})") from exc
     report(f"Video: {out} ({n} frames at {fps_value:g} fps)")
 
 

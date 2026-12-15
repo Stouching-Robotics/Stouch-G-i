@@ -4,11 +4,8 @@
 Data acquisition is the SDK's: each hand gets its own process calling
 ``sdk.open_glove``, so nothing here builds a stream-and-solver pipeline of its
 own any more and neither hand's solver shares an interpreter with the other's.
-What arrives is the client edition's frame -- solved joint positions in metres
-and finger force in newtons -- so the raw IMU quaternions, the raw pressure ADC
-matrix and the magnetometer registers are not on this side of the boundary at
-all.  Everything the viewer draws, including the pressure panel, is computed
-from those two arrays.
+The desktop recorder uses the solved joints and pressure ADC supplied by
+the user SDK. Unavailable IMU and processed pressure columns stay empty.
 
 Runs exactly like
 ``live_3d_bimanual`` (same persistent display config: wrist separation, palm
@@ -28,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 import copy
 import json
 import multiprocessing
@@ -41,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-import cv2
+from gui import qt_raster as cv2
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
@@ -97,11 +96,9 @@ from gui.rendering.tactile_overlay import (  # noqa: E402
 from gui.rendering.tactile_pressure_hand import (  # noqa: E402
     PressureHandMapper,
 )
-# A display-side helper borrowed from the recorder module: a joint low-pass.
-# It touches no sensor data; it lives there because the recorder is its other
-# caller.  ``view_state_metadata`` is the same idea for the persistent display
-# config's viewpoint, and lives with the session metadata it is written beside.
-from glove_io.recording import JointPositionSmoother  # noqa: E402
+from glove_io.recording import (  # noqa: E402
+    BimanualRecordingSession, JointPositionSmoother, SkeletonRenderer,
+)
 from glove_io.session import view_state_metadata  # noqa: E402
 from sdk.device import (  # noqa: E402
     DeviceManager, GloveHandMismatchError, detect_unbound_glove_links,
@@ -436,6 +433,9 @@ class _AbsentHandRuntime:
     latest_smoothed = None
     latest_force = None
     latest_adc = None
+    latest_imu = None
+    latest_tactile = None
+    latest_tactile_raw = None
     force_source = "unavailable"
     force_status = "unread"
     force_error = ""
@@ -478,6 +478,9 @@ class PublishedHandState:
         self.latest_smoothed = None
         self.latest_force = None
         self.latest_adc = None
+        self.latest_imu = None
+        self.latest_tactile = None
+        self.latest_tactile_raw = None
         self.force_source = "unavailable"
         self.force_status = "unread"
         self.force_error = ""
@@ -620,11 +623,15 @@ class BimanualViewer(Live3DViewer):
                  right_root_rotvec_sign=None,
                  display_config_path=DEFAULT_BIMANUAL_DISPLAY_CONFIG,
                  present_sides=None,
+                 recording_enabled=True, recording_state="idle",
                  stop_event=None, reference_slots=None, max_frame_age_s=0.25, **kwargs):
         self._bimanual_slots_cache: np.ndarray | None = None
         self._bimanual_mesh_slots_cache: list[np.ndarray | None] | None = None
         self._display_times: list[float] = []
         self._display_fps = 0.0
+        self.recording_enabled = bool(recording_enabled)
+        self.recording_state = str(recording_state)
+        self._record_action_requested: str | None = None
         self.present_sides = set(present_sides or ())
         # The session's own shutdown flag, so a worker stops waiting the moment
         # the session ends rather than on its next timeout.
@@ -857,6 +864,8 @@ class BimanualViewer(Live3DViewer):
         lines.append(
             L(f"界面: {self._display_fps:5.1f} FPS",
               f"GUI: {self._display_fps:5.1f} FPS"))
+        lines.append(L(f"已录制帧数: {self.frame_count}",
+                       f"Recorded frames: {self.frame_count}"))
         for side in ("left", "right"):
             status = self.side_status[side]
             side_name = L("左手", "LEFT") if side == "left" else L("右手", "RIGHT")
@@ -1379,6 +1388,7 @@ class BimanualViewer(Live3DViewer):
                             0.9, color, 2, cv2.LINE_AA)
         if not self._is_replaying():
             self._draw_startup_alignment_guide(img)
+            self._draw_record_button(img)
         return img
 
     def _draw_startup_alignment_guide(self, img: np.ndarray) -> None:
@@ -1388,7 +1398,7 @@ class BimanualViewer(Live3DViewer):
 
         card_w, card_h = 640, 126
         x0 = (self.canvas_w - card_w) // 2
-        y0 = 28
+        y0 = 104 if x0 + card_w >= self._record_button_rect()[0] else 28
         x1, y1 = x0 + card_w, y0 + card_h
         roi = img[y0:y1, x0:x1]
         panel = np.empty_like(roi)
@@ -1445,6 +1455,54 @@ class BimanualViewer(Live3DViewer):
     def _resizable_tactile_frames(self):
         return self._tactile_card_frames(self._viewport_tactile_inputs(), self._tactile_choices()[0])
 
+    def _record_button_rect(self) -> tuple[int, int, int, int]:
+        # Right-anchored, so it tracks the canvas width.  Draw and hit-test
+        # both go through here, which is what keeps them in agreement.
+        width = self.canvas_w
+        if width < 950 and self.tactile_panel_mode in {"matrix", "linear_matrix"}:
+            return width - 205, 12, width - 12, 48
+        return width - 305, 18, width - 22, 66
+
+    def _draw_record_button(self, img: np.ndarray) -> None:
+        x0, y0, x1, y1 = self._record_button_rect()
+        if not self.recording_enabled:
+            color, label = (75, 75, 75), L("录制已禁用", "RECORDING DISABLED")
+        elif self.recording_state == "recording":
+            color, label = (45, 55, 220), L("停止并保存", "STOP & SAVE")
+        elif self.recording_state == "saving":
+            color, label = (75, 75, 75), L("正在保存…", "SAVING…")
+        elif self.recording_state == "failed":
+            color, label = (45, 55, 220), L("保存失败 · 重试保存", "SAVE FAILED · RETRY")
+        elif self.recording_state == "saved":
+            color, label = (55, 145, 75), L("开始新录制", "START NEW RECORDING")
+        elif self.recording_state == "empty":
+            color, label = (75, 100, 145), L("空录制未保存 · 重录", "EMPTY TAKE NOT SAVED · RESTART")
+        else:
+            color, label = (55, 155, 70), L("开始录制", "START RECORDING")
+        cv2.rectangle(img, (x0, y0), (x1, y1), color, -1)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (150, 165, 190), 1)
+        label_scale = min(0.62, 0.62 * (x1 - x0 - 16) / max(1, text_size(label, 0.62, 2)[0]))
+        size = text_size(label, label_scale, 2)
+        origin = (
+            x0 + max(8, (x1 - x0 - size[0]) // 2),
+            y0 + (y1 - y0 + size[1]) // 2,
+        )
+        put_text(img, label, origin, label_scale, (245, 245, 245), 2)
+        if self.recording_enabled and self.recording_state in {
+                "idle", "empty", "recording", "failed"}:
+            hint = (L("空格 = 重试保存", "SPACE = retry save")
+                    if self.recording_state == "failed" else
+                    L("空格 = 开始 / 停止并保存", "SPACE = start / stop & save"))
+            put_text(img, hint, (x0 + 18, y1 + 20), 0.42, (200, 195, 185), 1)
+
+    def _request_record_toggle(self) -> None:
+        if self._is_replaying() or not self.recording_enabled:
+            return
+        self._record_action_requested = {
+            "idle": "start", "empty": "start", "saved": "start",
+            "recording": "stop", "failed": "retry",
+        }.get(self.recording_state)
+
     def _tactile_layout(self, shape):
         canvas = getattr(self, "_qcanvas", None)
         if canvas is None or not hasattr(self, "_tactile_resize"):
@@ -1458,12 +1516,62 @@ class BimanualViewer(Live3DViewer):
         if replay is not None:
             present.update(replay["sides"])
         sides = tuple(side for side in ("left", "right") if not present or side in present)
-        return tactile_development_layout(tuple(shape[:2]), control_rect=control, sides=sides)
+        x0, y0, x1, y1 = self._record_button_rect()
+        record = (x0, y0, x1, y1 + 28)
+        return tactile_development_layout(tuple(shape[:2]), control_rect=control,
+                                         record_rect=record, sides=sides)
+
+    def _on_mouse(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and not self._is_replaying():
+            x0, y0, x1, y1 = self._record_button_rect()
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                self._request_record_toggle()
+                return
+        super()._on_mouse(event, x, y, flags, param)
+
+    def _key_command(self, key: int):
+        if key == ord(" "):
+            self._request_record_toggle()
+            return
+        super()._key_command(key)
+
+    def consume_record_action(self) -> str | None:
+        action = self._record_action_requested
+        self._record_action_requested = None
+        return action
 
     def consume_selector_request(self) -> bool:
         requested = self.request_selector
         self.request_selector = False
         return requested
+
+    def defer_close(self) -> None:
+        self.exit_requested = False
+        if not self._qcanvas.isVisible():
+            self._qcanvas.show()
+
+    def confirm_close_after_recording_failure(self) -> bool:
+        from PySide6.QtWidgets import QMessageBox
+
+        self.defer_close()
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self._qcanvas, L("录制保存失败", "Recording save failed"),
+            L("关闭窗口会丢失尚未写盘的帧。确定关闭？",
+              "Closing will discard frames still waiting to be written. Close anyway?"),
+            buttons.Yes | buttons.No, buttons.No,
+        )
+        return answer == buttons.Yes
+
+    def set_recording_state(self, state: str, frame_count: int = 0) -> None:
+        if state not in {"disabled", "idle", "recording", "saving", "failed", "saved", "empty"}:
+            raise ValueError(f"invalid recording state: {state}")
+        self.recording_state = state
+        replay = getattr(self._qcanvas, "_replay_button", None)
+        if replay is not None:
+            replay.setEnabled(state not in {"recording", "saving", "failed"})
+        self.frame_count = int(frame_count)
+        self._redraw_requested = True
 
     def set_tactile_snapshot(self, side, snapshots):
         snapshot = snapshots[side]
@@ -1975,6 +2083,33 @@ class _LinkHealth:
         }
 
 
+def make_result(runtimes, projector, present_sides):
+    def slot_of(side: str, attr: str) -> np.ndarray:
+        value = getattr(runtimes[side], attr)
+        if value is None:
+            return np.full((21, 3), np.nan, np.float32)
+        return np.asarray(value, np.float32).reshape(21, 3)
+
+    hands3d = np.stack([slot_of("left", "latest_joints"),
+                        slot_of("right", "latest_joints")]).astype(np.float32)
+    smoothed = np.stack([slot_of("left", "latest_smoothed"),
+                         slot_of("right", "latest_smoothed")]).astype(np.float32)
+    hands2d = np.stack([projector.project(smoothed[index])[0] for index in range(2)])
+    ready = [side in present_sides and not runtimes[side].warming_up
+             for side in ("left", "right")]
+    presents = [side in present_sides for side in ("left", "right")]
+    return {
+        "hands2d": hands2d,
+        "hands3d": hands3d,
+        "smoothed": smoothed,
+        "labels": ["Left", "Right"],
+        "presents": presents,
+        "propagated": [False, False],
+        "stage2": ready,
+        "reprojection_error": [float("nan"), float("nan")],
+    }
+
+
 def _snapshot(runtimes, present_sides, state_lock):
     """Read the published per-side state under ``state_lock``.
 
@@ -2182,12 +2317,18 @@ def _read_newest(glove, timeout):
     mirrors it.
     """
 
-    newest: dict[str, object] = {}
+    newest = {}
+    samples = {}
     drained = 0
     wait = timeout
     while True:
         try:
-            frame = glove.read(wait)
+            # Keep the recording sample paired with the exact solve, including
+            # when the queue is drained. The public SDK frame stays restricted.
+            from sdk.user_facade import restrict
+            sample = glove._inner.read(wait)
+            frame = restrict(sample)
+            samples[str(frame.side)] = sample
         except StreamTimeoutError:
             break
         side = str(frame.side)
@@ -2205,13 +2346,31 @@ def _read_newest(glove, timeout):
         if drained >= _MAX_DRAIN:
             break
         wait = 0.0
-    return newest, drained
+    return newest, drained, samples
+
+
+def _make_hand_worker(side, calib_paths, links, serials, registry_path, solve_rate,
+                      state_queue, stop_event, *, contact_control, root_limits_control,
+                      root_limits_blending_control, fist_correction_control,
+                      parallel_adduct_control, force_command_queue, force_result_queue,
+                      raw_imu_history):
+    return multiprocessing.Process(
+        target=hand_solver_process,
+        args=(side, calib_paths, links, serials, registry_path, solve_rate, state_queue, stop_event),
+        kwargs=dict(contact_control=contact_control, root_limits_control=root_limits_control,
+                    root_limits_blending_control=root_limits_blending_control,
+                    fist_correction_control=fist_correction_control,
+                    parallel_adduct_control=parallel_adduct_control,
+                    force_command_queue=force_command_queue, force_result_queue=force_result_queue,
+                    raw_imu_history=raw_imu_history),
+        name=f"sdk-{side}", daemon=True)
 
 
 def hand_solver_process(side, calib_paths, links, serials, registry_path,
                         solve_rate, state_queue, stop_event,
-                        contact_control=None, root_limits_control=None,
+                        *, contact_control=None, root_limits_control=None,
                         root_limits_blending_control=None, fist_correction_control=None,
+                        parallel_adduct_control=None,
                         force_command_queue=None, force_result_queue=None,
                         raw_imu_history=None):
     """One process for one hand's SDK pipeline, publishing to the parent.
@@ -2283,7 +2442,11 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                 setter = getattr(glove, 'set_fist_correction_enabled', None)
                 if setter is not None:
                     setter(bool(fist_correction_control.value))
-            frames, drained = _read_newest(glove, _READ_TIMEOUT_S)
+            if parallel_adduct_control is not None:
+                setter = getattr(glove, 'set_parallel_adduct_enabled', None)
+                if setter is not None:
+                    setter(bool(parallel_adduct_control.value))
+            frames, drained, samples = _read_newest(glove, _READ_TIMEOUT_S)
             if not frames:
                 continue
             # perf_counter (QPC) is system-wide monotonic, so the host_s
@@ -2391,12 +2554,18 @@ def hand_solver_process(side, calib_paths, links, serials, registry_path,
                         if window_s > 0.0 else 0.0)
                 else:
                     measured_fps = 0.0
+                sample = samples[hand_side]
                 status = frame.status
                 details = getattr(status, "details", None) or {}
                 _publish_latest(state_queue, {
                     "type": "solve",
                     "side": hand_side,
                     "joints": joints,
+                    "imu": getattr(sample, "imu_xyzw", None),
+                    "raw_imu": getattr(sample, "raw_imu_xyzw", None),
+                    "raw_present": getattr(sample, "raw_imu_present", None),
+                    "raw_valid": getattr(sample, "raw_imu_valid", None),
+                    "raw_device_timestamp_us": getattr(sample, "raw_device_timestamp_us", None),
                     "mesh_vertices": glove.mesh_vertices_m,
                     "smoothed": smoothed,
                     "safety": bool(status.safety_intervened),
@@ -2494,10 +2663,15 @@ def _drain_hand_queue(state_queue, runtimes) -> dict | None:
             if scan is not None:
                 state.tactile_scan=scan
             state.latest_force_n=state.latest_force
-            state.latest_tactile_raw=state.latest_adc
-            state.latest_tactile_fresh=state.force_fresh
+            state.latest_tactile_raw = state.latest_adc
+            # Match the viewport's uncalibrated ADC display. Never put N in an ADC column.
+            state.latest_tactile = (None if state.latest_adc is None else
+                                    np.maximum(_DISPLAY_ADC_FLOOR, state.latest_adc))
+            state.latest_tactile_fresh = state.force_fresh
             state.force_version = message["force_version"]
             continue
+        for field in ("imu", "raw_imu", "raw_present", "raw_valid", "raw_device_timestamp_us"):
+            setattr(state, "latest_" + field, message.get(field))
         state.latest_joints = message["joints"]
         state.latest_mesh_vertices = message.get("mesh_vertices")
         state.latest_smoothed = message["smoothed"]
@@ -2516,6 +2690,189 @@ def _drain_hand_queue(state_queue, runtimes) -> dict | None:
         state.link_kind = message.get("link_kind") or "usb"
     return fatal
 
+
+
+RECORD_FPS = 60.0
+
+
+class _LiveRecording:
+    """Coordinate one live session across the GUI, sampler, and save worker.
+
+    The condition guards state and ownership handoffs. The sampler owns an
+    in-flight add until it publishes its frame count. Saving pauses sampling
+    and waits for that add in the background. Preview uses only the cached count.
+    """
+
+    def __init__(self, *, enabled: bool):
+        self._rec_lock = threading.Condition()
+        self._state = "idle" if enabled else "disabled"
+        self._session: BimanualRecordingSession | None = None
+        self._frame_count = 0
+        self._adding = False
+        self._add_failed = False
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="save-recording")
+        self._save: Future[Path | None] | None = None
+        self.sampler_error: BaseException | None = None
+
+    def attach(self, session: BimanualRecordingSession) -> None:
+        with self._rec_lock:
+            self._session = session
+
+    def start(self, now_s: float, viewer) -> Path | None:
+        with self._rec_lock:
+            session = self._session
+            if (self._state not in {"idle", "saved", "empty"} or session is None
+                    or not session.start(now_s)):
+                return None
+            # Capture the actual view at the start of each take, after alignment.
+            display = session.metadata["display"]
+            display["palm_target_bases"] = np.asarray(viewer._palm_target_bases).copy()
+            display["fixed_rotation_matrices"] = [
+                rot.as_matrix() if rot is not None else np.eye(3)
+                for rot in viewer._display_rotations]
+            display["startup_corrections"] = [
+                rot.as_matrix() for rot in viewer._startup_alignment_corrections]
+            self._frame_count = 0
+            self._add_failed = False
+            self._state = "recording"
+            return session.output_path
+
+    def status(self) -> tuple[str, int]:
+        with self._rec_lock:
+            return self._state, self._frame_count
+
+    def sampling_take(self) -> int | None:
+        with self._rec_lock:
+            session = self._session
+            if self._state == "recording" and session is not None:
+                return session.take_index
+            return None
+
+    @staticmethod
+    def _log_io_error(action: str, path: Path, exc: OSError) -> None:
+        # The console log can share the recording volume in a frozen build.
+        with suppress(OSError):
+            print(f"Adaptive recording {action} failed for {path}: {exc}",
+                  file=sys.stderr, flush=True)
+
+    def add(self, take_index: int, now_s: float, result, runtimes) -> None:
+        with self._rec_lock:
+            session = self._session
+            if (self._state != "recording" or session is None
+                    or session.take_index != take_index):
+                return
+            self._adding = True
+        frame_count = None
+        failed = False
+        try:
+            try:
+                session.add(now_s, result, runtimes)
+            except OSError as exc:
+                failed = True
+                self._log_io_error("write", session.output_path, exc)
+            frame_count = session.frame_count
+        finally:
+            with self._rec_lock:
+                if frame_count is not None:
+                    self._frame_count = frame_count
+                if failed:
+                    self._add_failed = True
+                    self._state = "failed"
+                self._adding = False
+                self._rec_lock.notify_all()
+
+    def request_save(self, view_metadata: dict, *, retry: bool = False) -> bool:
+        with self._rec_lock:
+            expected_state = "failed" if retry else "recording"
+            session = self._session
+            if (self._save is not None or self._state != expected_state
+                    or session is None):
+                return False
+            self._save = self._executor.submit(self._save_take, session, view_metadata)
+            self._state = "saving"
+            return True
+
+    def _save_take(self, session: BimanualRecordingSession,
+                   view_metadata: dict) -> Path | None:
+        with self._rec_lock:
+            self._rec_lock.wait_for(lambda: not self._adding)
+            # An add already in flight may fail after the stop request.
+            if self._state == "failed":
+                return None
+        return session.stop_and_save(view_metadata)
+
+    def poll_save(self, *, wait: bool = False) -> None:
+        future = self._save
+        if future is None or (not wait and not future.done()):
+            return
+        try:
+            saved = future.result()
+        except OSError as exc:
+            with self._rec_lock:
+                self._state = "failed"
+            self._log_io_error("save", self._session.output_path, exc)
+            return
+        finally:
+            self._save = None
+
+        with self._rec_lock:
+            if self._state == "failed":
+                return
+            self._state = "saved" if saved is not None else "empty"
+        if saved is not None:
+            print(f"Adaptive recording saved: {saved}")
+        else:
+            print("No valid bimanual frames; no file was created.")
+
+    def finish(self, view_metadata: dict, *, headless: bool = False) -> bool:
+        try:
+            self.request_save(view_metadata)
+            self.poll_save(wait=True)
+            failed = self.status()[0] == "failed"
+            if failed and headless and self._add_failed:
+                # Preserve the accepted prefix if storage recovered. Keep the
+                # failure exit status because capture stopped early.
+                self.request_save(view_metadata, retry=True)
+                self.poll_save(wait=True)
+            return not failed
+        finally:
+            self._executor.shutdown()
+
+
+def recorder_loop(runtimes, present_sides, projector, args,
+                  state_lock, stop_event, recording):
+    """Sample copy-on-publish hand state at a fixed wall-clock cadence."""
+    interval = 1.0 / RECORD_FPS
+    next_record = 0.0
+    previous_take = None
+    try:
+        while not stop_event.is_set():
+            # perf_counter (QPC) avoids the coarser Windows monotonic clock.
+            now = time.perf_counter()
+            take_index = recording.sampling_take()
+            if take_index is not None:
+                if take_index != previous_take:
+                    next_record = now
+                if now >= next_record:
+                    with state_lock:
+                        fresh = {side for side in present_sides
+                                 if runtimes[side].latest_joints is not None
+                                 and not runtimes[side].warming_up
+                                 and now - runtimes[side].latest_host_s <= args.max_frame_age}
+                        sample = {side: copy.copy(runtime) if side in fresh else _AbsentHandRuntime(side)
+                                  for side, runtime in runtimes.items()}
+                    if fresh:
+                        result = make_result(sample, projector, fresh)
+                        recording.add(take_index, now, result, sample)
+                # Advance the clock without bursting duplicate rows after a delay.
+                while now >= next_record:
+                    next_record += interval
+            previous_take = take_index
+            stop_event.wait(
+                max(interval - (time.perf_counter() - now), 0.001))
+    except BaseException as exc:  # surfaced to the main loop
+        recording.sampler_error = exc
 
 
 def _parse_args(argv=None):
@@ -2977,9 +3334,10 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
     stop_event = multiprocessing.Event()
     # Shared by both hands: negative contact strength means disabled.
     contact_control = multiprocessing.Value("d", -1.0)
-    root_limits_control = multiprocessing.Value("b", True)
+    root_limits_control = multiprocessing.Value("b", False)
     root_limits_blending_control = multiprocessing.Value("b", True)
     fist_correction_control = multiprocessing.Value("b", True)
+    parallel_adduct_control = multiprocessing.Value('b', True)
     # One reader process per hand, and one queue back each.  A hand that is not
     # connected has no runtime to feed and is never opened.
     readers: dict[str, multiprocessing.Process] = {}
@@ -3007,6 +3365,9 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
     prev_link_drops: dict[str, dict[str, int] | None] = {
         side: None for side in present_sides}
     session_result: int | str | _LiveLinkFailure = 0
+    recording = _LiveRecording(enabled=bool(present_sides) and not args.no_display)
+    recorder = None
+    exit_after_save: int | str | None = None
     try:
         # One reader process per hand: the SDK pipeline owns the link and the
         # solve, and running it off the GUI's thread is what keeps a solve
@@ -3020,27 +3381,47 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
             state_queue = multiprocessing.Queue(maxsize=8)
             force_command_queue = multiprocessing.Queue(maxsize=4)
             force_result_queue = multiprocessing.Queue(maxsize=4)
-            reader = multiprocessing.Process(
-                target=hand_solver_process,
-                args=(side, calib_paths, links, serials,
-                      args.registry, solve_rate, state_queue, stop_event,
-                      contact_control, root_limits_control,
-                      root_limits_blending_control, fist_correction_control,
-                      force_command_queue, force_result_queue),
-                kwargs={"raw_imu_history": raw_imu_history.get(side)},
-                name=f"sdk-{side}",
-                daemon=True,
+            reader = _make_hand_worker(
+                side, calib_paths, links, serials, args.registry, solve_rate, state_queue, stop_event,
+                contact_control=contact_control, root_limits_control=root_limits_control,
+                root_limits_blending_control=root_limits_blending_control,
+                fist_correction_control=fist_correction_control,
+                parallel_adduct_control=parallel_adduct_control,
+                force_command_queue=force_command_queue, force_result_queue=force_result_queue,
+                raw_imu_history=raw_imu_history.get(side),
             )
             state_queues[side] = state_queue
             force_command_queues[side] = force_command_queue
             force_result_queues[side] = force_result_queue
             readers[side] = reader
             reader.start()
+        if present_sides and not args.no_display:
+            projector = SkeletonRenderer()
+            recorder = threading.Thread(
+                target=recorder_loop,
+                args=(runtimes, present_sides, projector, args,
+                      state_lock, stop_event, recording),
+                name="recorder", daemon=True)
+            recorder.start()
         next_display = started
         display_interval = 1.0 / max(float(args.fps), 1.0)
         next_link_diag = started
         while True:
             now = time.perf_counter()
+            if recording.sampler_error is not None:
+                raise recording.sampler_error
+            recording.poll_save()
+            recording_state, frame_count = recording.status()
+            if viewer and viewer.recording_state != recording_state:
+                viewer.set_recording_state(recording_state, frame_count)
+            if recording_state == "failed":
+                exit_after_save = None
+                if args.no_display:
+                    session_result = 1
+                    break
+            elif exit_after_save is not None and recording_state in {"saved", "empty"}:
+                session_result = exit_after_save
+                break
             if readers:
                 fatal = None
                 with state_lock:
@@ -3127,7 +3508,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
             # one hand dropping past the age limit while the other runs on is
             # ordinary. A detected hand with no first frame must not block the
             # other hand's viewport. It stays NaN until it actually publishes;
-            # recorder_loop independently requires every selected hand.
+            # the recorder marks missing hands absent on each row.
             fresh_sides = {
                 side for side in present_sides
                 if now - snap[side]["host_s"] <= args.max_frame_age}
@@ -3178,6 +3559,43 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                             file=sys.stderr)
                 fixed_rotations = fixed_bimanual_display_rotations(
                     initial, palm_target_bases)
+                if present_sides and not args.no_display:
+                    output_path = (
+                        PROJECT_ROOT / "data/keypoints_21_bimanual" /
+                        datetime.now().strftime("%Y%m%d_%H%M%S_%f") / "chunk-000.parquet")
+                    recording_metadata = {
+                        "mode": "bimanual_auto",
+                        "app_version": APP_VERSION,
+                        "sides": list(present_sides),
+                        "sample_fps": RECORD_FPS,
+                        "devices": {
+                            side: {"usb_serial": serials.get(side, "")}
+                            for side in present_sides
+                        },
+                        "calibration_files": {
+                            side: str(path.resolve()) for side, path in calib_paths.items()
+                        },
+                        "view": view_state_metadata(view_state),
+                        "display": {
+                            "recorded_source": "raw",
+                            "separation_m": separation_m,
+                            "palm_target_bases": palm_target_bases,
+                            "fixed_rotation_matrices": np.stack([
+                                (rotation.as_matrix() if rotation is not None
+                                 else np.eye(3))
+                                for rotation in fixed_rotations
+                            ]),
+                            "stabilize_palm_bases": False,
+                            "left_root_rotvec_sign": left_root_rotvec_sign,
+                            "right_root_rotvec_sign": right_root_rotvec_sign,
+                            "default_config": str(args.display_config.resolve()),
+                        },
+                        "kinematics": {
+                            "pose_postprocess_by_side": dict(pose_postprocess),
+                        },
+                    }
+                    recording.attach(BimanualRecordingSession(
+                        output_path, serials=serials, metadata=recording_metadata))
                 if not args.no_display:
                     visible = initial.copy()
                     for slot, side in enumerate(("left", "right")):
@@ -3192,6 +3610,8 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                         right_root_rotvec_sign=right_root_rotvec_sign,
                         display_config_path=None,
                         present_sides=present_sides,
+                        recording_enabled=bool(present_sides),
+                        recording_state=recording_state,
                         display_mode=args.display_mode,
                         stop_event=stop_event,
                         reference_slots=initial, max_frame_age_s=args.max_frame_age,
@@ -3208,9 +3628,12 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                         root_limits_blending_control.value = bool(enabled)
                     def set_fist_correction(enabled):
                         fist_correction_control.value = bool(enabled)
+                    def set_parallel_adduct(enabled):
+                        parallel_adduct_control.value = bool(enabled)
                     viewer.bind_root_limits(set_root_limits)
                     viewer.bind_root_limits_blending(set_root_limits_blending)
                     viewer.bind_fist_correction(set_fist_correction)
+                    viewer.bind_parallel_adduct(set_parallel_adduct)
                     viewer.bind_contact_controls(
                         set_contacts,
                         experimental='gesture-retarget-v1' in pose_postprocess.values(),
@@ -3286,7 +3709,7 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                     joint_index = 0 if viewer.display_mode == "hand" else 1
                     viewer.update_both(
                         shown["left"][joint_index], shown["right"][joint_index],
-                        processed_frame_index, statuses,
+                        frame_count, statuses,
                         mesh_slots=[shown["left"][2], shown["right"][2]])
                 processed_frame_index += 1
                 # Fixed-timestep accumulator.  Resetting from `now` added the
@@ -3309,11 +3732,38 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
 
             if viewer:
                 keep_running = viewer.tick()
-                if viewer.consume_selector_request():
-                    session_result = "selector"
-                    break
-                if not keep_running:
-                    break
+                action = viewer.consume_record_action()
+                if viewer.consume_selector_request() or not keep_running:
+                    recording_state, frame_count = recording.status()
+                    requested_exit = "selector" if keep_running else 0
+                    if recording_state in {"recording", "saving"}:
+                        exit_after_save = requested_exit
+                        recording.request_save(view_state_metadata(view_state))
+                        if not keep_running:
+                            viewer.defer_close()
+                    elif recording_state != "failed":
+                        session_result = requested_exit
+                        break
+                    elif not keep_running:
+                        viewer.set_recording_state(recording_state, frame_count)
+                        if viewer.confirm_close_after_recording_failure():
+                            session_result = 1
+                            break
+                elif action == "start":
+                    try:
+                        path = recording.start(time.perf_counter(), viewer)
+                    except OSError as exc:
+                        from PySide6.QtWidgets import QMessageBox
+                        QMessageBox.warning(viewer._qcanvas, L("无法开始录制", "Cannot start recording"),
+                                            f"{output_path.parent}\n{exc}")
+                        continue
+                    if path is not None:
+                        viewer.set_recording_state("recording")
+                        print(f"Adaptive recording started: {path}")
+                elif action in {"stop", "retry"}:
+                    if recording.request_save(
+                            view_state_metadata(view_state), retry=action == "retry"):
+                        viewer.set_recording_state(*recording.status())
             # Deadline-aware pacing: sleep only until the next display slot
             # (clamped 1-10 ms) instead of a fixed 10 ms.  When the loop runs
             # behind the gate the fixed sleep was pure overhead; the floor
@@ -3322,20 +3772,29 @@ def _run_live_session(args, *, connection_notice=None) -> int | str | _LiveLinkF
                 0.001, min(0.010, next_display - time.perf_counter())))
     finally:
         stop_event.set()
-        # Worker joins can take seconds while serial readers/queue feeders
-        # stop. Close the window first: leaving it visible without pumping Qt
-        # makes an orderly session exit look like a frozen live viewport.
-        if viewer:
-            viewer.close()
-        for reader in readers.values():
-            reader.join(timeout=5.0)
-            if reader.is_alive():
-                reader.terminate()
-                reader.join(timeout=1.0)
-        for session_queue in (*state_queues.values(),
-                              *force_command_queues.values(), *force_result_queues.values()):
-            session_queue.cancel_join_thread()
-            session_queue.close()
+        try:
+            # Worker joins can take seconds while serial readers/queue feeders
+            # stop. Close the window first: leaving it visible without pumping Qt
+            # makes an orderly session exit look like a frozen live viewport.
+            if viewer:
+                viewer.close()
+            for reader in readers.values():
+                reader.join(timeout=5.0)
+                if reader.is_alive():
+                    reader.terminate()
+                    reader.join(timeout=1.0)
+            for session_queue in (*state_queues.values(),
+                                  *force_command_queues.values(), *force_result_queues.values()):
+                session_queue.cancel_join_thread()
+                session_queue.close()
+            if recorder is not None:
+                recorder.join(timeout=3.0)
+        finally:
+            if not recording.finish(
+                    view_state_metadata(view_state), headless=args.no_display):
+                session_result = 1
+    if recording.sampler_error is not None:
+        raise recording.sampler_error
     elapsed = time.perf_counter() - started
     print(
         f"Adaptive bimanual run finished: {processed_frame_index} preview "

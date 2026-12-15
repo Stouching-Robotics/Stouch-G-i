@@ -147,6 +147,8 @@ class HandStateMachine(StateMachine):
         self._fist_pose = None
         self._fist_capture_xyzw = None
         self._fist_capture_dependency = None
+        self._pending_adduct = None
+        self.include_parallel_adduct = True
         self._installation_open_xyzw = None
         self._shared_level_xyzw = None
         self._calibration_workflow = "simplified"
@@ -288,6 +290,7 @@ class HandStateMachine(StateMachine):
         self._fist_pose = None
         self._fist_capture_xyzw = None
         self._fist_capture_dependency = None
+        self._pending_adduct = None
         self._installation_open_xyzw = None
         self._mano_state.calib_inst_pose_0 = trivial_mano_pose
         self._mano_state.calib_inst_pose_2 = trivial_mano_pose
@@ -306,6 +309,7 @@ class HandStateMachine(StateMachine):
         self._fist_pose = None
         self._fist_capture_xyzw = None
         self._fist_capture_dependency = None
+        self._pending_adduct = None
         self._mano_state.calib_shape_index.clear()
         self._mano_state.calib_shape_middle.clear()
         self._mano_state.calib_shape_ring.clear()
@@ -778,6 +782,64 @@ class HandStateMachine(StateMachine):
             return
         self._set_calibration_status(
             True, f"Installation pose {trigger_type.value} was captured and passed the motion check")
+
+    def update_parallel_adduct(self, trigger):
+        """Capture a straight, adducted hold and store four-finger spread offsets."""
+        if trigger != "capture":
+            self._set_calibration_status(
+                False, "parallel adduct capture expects the capture trigger",
+                retry_steps=("parallel_adduct",))
+            return
+        calibrator = self._mano_state.get_calibrator()
+        if calibrator is None or not calibrator.local_inst_calibrated:
+            self._set_calibration_status(
+                False, "Complete root and installation calibration first",
+                retry_steps=("parallel_adduct",))
+            return
+        try:
+            sequence = get_seq_hand_pose_input(self._buffer, n=90, timeout=8)
+            imu = np.stack([frame.as_quat() for frame in sequence]).astype(np.float64)
+            import json
+            import tempfile
+            from algorithm.parallel_adduct import fit_offsets
+            from pathlib import Path
+            document = {
+                "side": self.hand_id.value,
+                "channel_to_hand": list(self._hand_config.channel_to_hand or []),
+                "fps": self._hand_config.fps,
+                "hardware_id": self._hand_config.hardware_id,
+                "usb_vid": self._hand_config.usb_vid,
+                "usb_pid": self._hand_config.usb_pid,
+                "param_inst_calib": self._hand_config.param_inst_calib,
+                "param_shape_calib": self._hand_config.param_shape_calib,
+            }
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "calibration.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                from algorithm.solver import HandSolverEngine
+                engine = HandSolverEngine(self.hand_id.value, path)
+                fitted = fit_offsets(engine, imu, np.ones(len(imu), dtype=bool))
+            degrees = [round(float(value), 3) for value in fitted["offsets_deg"]]
+        except Exception as exc:
+            self._set_calibration_status(
+                False, f"Parallel adduct fit failed: {exc}",
+                retry_steps=("parallel_adduct",))
+            return
+        self._pending_adduct = {
+            "schema": "stouch-parallel-adduct-v1",
+            "fingers": ["index", "middle", "ring", "little"],
+            "offsets_deg": degrees,
+            "window_s": [0.0, 0.0],
+            "recording": "calibration-capture",
+        }
+        text = ", ".join(f"{value:+.1f}°" for value in degrees)
+        self._set_calibration_status(
+            True, f"Parallel adduct offsets (index, middle, ring, little): {text}. "
+                  "Written when calibration is saved.")
+
+    def commit_parallel_adduct(self):
+        """Adduction offsets are stored in the hand calibration JSON by build_payload."""
+        return None
 
     def update_fist_calibrator(self, trigger_type: MoCapCalibrateFistType):
         """四指握拳标定（思路一）：实测四指弯曲时的横向偏移并存入校准器。

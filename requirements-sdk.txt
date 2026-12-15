@@ -14,3 +14,4 @@ python-statemachine==3.2.1
 loguru==0.7.3
 pydantic==2.13.4
 pyserial==3.5
+tqdm==4.70.0
